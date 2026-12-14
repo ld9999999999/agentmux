@@ -47,6 +47,7 @@ App :: struct {
 	font_size:   f32,
 	ui:          Ui,
 	density:     f32, // pixels per point
+	quit_ask:    Quit_Ask, // nvim was asked to quit: close ngam? (quitask.odin)
 	settings:    Settings,
 	dark:        bool, // the theme in use
 	wake_event:  u32, // serve's frames or a preview fetch are waiting
@@ -428,6 +429,7 @@ close_session :: proc(app: ^App) -> int {
 
 // session_ended handles serve exiting by itself: after :qa, or a failure.
 session_ended :: proc(app: ^App) {
+	app.quit_ask = {}
 	host := strings.clone(app.host, context.temp_allocator)
 	lost := host != "" && app.editor_up
 	code := close_session(app)
@@ -565,7 +567,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.mouse = {i32(ev.button.x * app.density), i32(ev.button.y * app.density)}
 		app.click_mods = sdl.GetModState()
 		app.click_count = int(ev.button.clicks)
-		if askpass_open() || ((app.menu.open || app.quick.open) && !app.setup_open) {
+		if askpass_open() || quit_ask_open(app) || ((app.menu.open || app.quick.open) && !app.setup_open) {
 			// The menu or quick open takes the click; one outside closes it.
 			if b, ok := ui_mouse_button(ev.button.button); ok {
 				ui_frame_now(app)
@@ -620,7 +622,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.need_draw = true
 	case .MOUSE_WHEEL:
 		mx := i32(ev.wheel.mouse_x * app.density)
-		if askpass_open() {
+		if askpass_open() || quit_ask_open(app) {
 			return
 		}
 		if app.quick.open && !app.setup_open {
@@ -653,6 +655,11 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 			// The dialog takes every key while ssh waits for an answer.
 			app.input.suppress_text = app.input.suppress_text || action != .None
 			askpass_key(app, ev.key, action)
+			return
+		}
+		if quit_ask_open(app) {
+			app.input.suppress_text = true
+			quit_ask_key(app, ev.key.key)
 			return
 		}
 		switch action {
@@ -745,6 +752,10 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		}
 	case .TEXT_INPUT:
 		text := string(ev.text.text)
+		if quit_ask_open(app) {
+			app.input.suppress_text = false
+			return
+		}
 		if askpass_open() {
 			if !app.input.suppress_text {
 				askpass_type(text)
@@ -882,7 +893,7 @@ editor_wheel :: proc(app: ^App, dx, dy: f32) {
 // loop_timeout is how long the main loop may sleep, in ms, or -1 for
 // until the next event.
 loop_timeout :: proc(app: ^App) -> i32 {
-	if askpass_open() && app.need_draw {
+	if (askpass_open() || quit_ask_open(app)) && app.need_draw {
 		return 0 // the dialog fits itself to its text a frame late
 	}
 	if panel_animating(app) || grid_animating(&app.grid) {
@@ -970,6 +981,7 @@ handle_control :: proc(app: ^App, payload: []byte) {
 		ext_session_started(app) // 'cmdheight' stays 0
 		buffers_session_started(app) // after the reset, which empties the list
 		editbar_session_started(app) // change bars and blame
+		quit_session_started(app) // nvim asks before it quits
 		git_reset(&app.git)
 		sessions_reset(&app.sessions)
 		panel_session_started(app)
@@ -1070,7 +1082,8 @@ Z_BAR :: 1 << 20
 Z_TOAST :: Z_BAR + 1
 Z_OVERLAY :: Z_BAR + 2
 Z_SETUP :: Z_BAR + 3
-Z_ASK :: Z_BAR + 5 // ssh's questions, above everything; Z_ASK - 1 dims the rest
+Z_QUIT :: Z_BAR + 5 // close ngam after nvim's quit? Z_QUIT - 1 dims the rest
+Z_ASK :: Z_BAR + 7 // ssh's questions, above everything; Z_ASK - 1 dims the rest
 
 // redraw builds the UI for this frame and draws everything.
 redraw :: proc(app: ^App) {
@@ -1091,6 +1104,7 @@ redraw :: proc(app: ^App) {
 	if app.setup_open {
 		setup_frame(app)
 	}
+	quit_ask_frame(app)
 	askpass_frame(app)
 	mu.end(ctx)
 

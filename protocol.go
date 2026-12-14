@@ -10,7 +10,7 @@ import (
 
 // Frames on the holder socket: 1 type byte, 4 byte big-endian length, payload.
 const (
-	frameHello  = 'H' // client -> holder, first frame: "attach", "send" or "editor"
+	frameHello  = 'H' // client -> holder, first frame: "attach", "send", "editor" or "agy-context"
 	frameData   = 'D' // both ways: terminal bytes
 	frameResize = 'R' // client -> holder: rows u16, cols u16
 	frameKill   = 'K' // client -> holder: stop the agent and exit

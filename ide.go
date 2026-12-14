@@ -42,6 +42,7 @@ type ideServer struct {
 	pending   map[int]chan editorMsg
 	pendingOn map[int]net.Conn // the editor link each pending call went to
 	nextID    int
+	agyLast   map[string]string // last editor context injected per agy conversation
 }
 
 // editorMsg is one JSON message on the editor link, in either direction.
@@ -96,6 +97,12 @@ type ideDialect struct {
 	// only when the user types in the agent's terminal. The agent redraws
 	// on each one, which gets in its way while it works.
 	holdSelection bool
+	// noWS: the agent does not connect over WebSocket (e.g. agy reads the
+	// holder's state through a PreInvocation hook instead).
+	noWS bool
+	// alwaysConnected: report connected=true to nvim as soon as the editor
+	// link opens, so nvim streams selection updates immediately.
+	alwaysConnected bool
 }
 
 var ideDialects = map[string]ideDialect{
@@ -120,6 +127,13 @@ var ideDialects = map[string]ideDialect{
 		env:           func(ide *ideServer) []string { return []string{"PI_IDE_LOCK_DIR=" + ide.d.lockDir(ide.s)} },
 		holdSelection: true,
 	},
+	// agy reads nvim's open file and selection through a PreInvocation hook
+	// installed under ~/.gemini/config/plugins/agentmux/.
+	"agy": {
+		name:            "agy",
+		noWS:            true,
+		alwaysConnected: true,
+	},
 }
 
 func claudeConfigDir() string {
@@ -134,6 +148,23 @@ func startIDE(s *Session, kind string) (*ideServer, error) {
 	d, ok := ideDialects[kind]
 	if !ok {
 		return nil, fmt.Errorf("unknown ide %q", kind)
+	}
+	if d.noWS {
+		if kind == "agy" {
+			if err := ensureAgyPlugin(); err != nil {
+				return nil, err
+			}
+		}
+		ide := &ideServer{
+			s:         s,
+			d:         d,
+			clients:   map[*websocket.Conn]bool{},
+			pending:   map[int]chan editorMsg{},
+			pendingOn: map[int]net.Conn{},
+			agyLast:   map[string]string{},
+		}
+		log.Printf("ide: tracking editor state for %s", d.name)
+		return ide, nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -180,12 +211,21 @@ func startIDE(s *Session, kind string) (*ideServer, error) {
 	return ide, nil
 }
 
-func (ide *ideServer) env() []string { return ide.d.env(ide) }
+func (ide *ideServer) env() []string {
+	if ide.d.env == nil {
+		return nil
+	}
+	return ide.d.env(ide)
+}
 
 func (ide *ideServer) close() {
-	os.Remove(ide.lockPath)
-	os.Remove(ide.s.Path("ide.lock"))
-	ide.srv.Close()
+	if ide.lockPath != "" {
+		os.Remove(ide.lockPath)
+		os.Remove(ide.s.Path("ide.lock"))
+	}
+	if ide.srv != nil {
+		ide.srv.Close()
+	}
 }
 
 func removeStaleIDELock(s *Session) {
@@ -639,7 +679,7 @@ func (ide *ideServer) tellEditor(connected bool) {
 func (ide *ideServer) serveEditor(conn net.Conn) {
 	ide.useEditor(conn)
 	ide.mu.Lock()
-	connected := len(ide.clients) > 0
+	connected := len(ide.clients) > 0 || ide.d.alwaysConnected
 	ide.mu.Unlock()
 	_ = writeFrame(conn, frameEditor, ide.status(connected))
 	defer func() {

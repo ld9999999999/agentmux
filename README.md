@@ -24,7 +24,9 @@ For a graphical client, see [ngam](ngam/README.md).
 - **A stateless editor.** The session keeps nvim's layout and unsaved
   edits, so nvim itself is stateless. Cleanup is done when deleting a session.
 - **The agent can see your editor.** Claude Code and pi (with pi-ide) get the
-  open file, your selection and nvim's diagnostics with each message.
+  open file, your selection and nvim's diagnostics with each message;
+  `agy` gets the open file, cursor line and selection automatically via a
+  `PreInvocation` hook plugin installed by agentmux.
   pi gets the file and selection only once you type in its terminal, so
   moving around in nvim does not disturb it while it works.
 - **Review edits in nvim.** When the agent asks before an edit, the change
@@ -95,7 +97,7 @@ vim.keymap.set({ 'n', 'x' }, '<leader>as', '<Plug>(agentmux-send)')
 |---|---|
 | `claude` | yes |
 | `codex` | the latest conversation in the folder |
-| `gemini` | no |
+| `agy` / `gemini` | the latest conversation in the folder |
 | `pi` (1.4 or newer) | yes |
 | `shell` | no |
 
@@ -104,6 +106,35 @@ To add an agent or change one, write `~/.agentmux/agents.json`:
 ```json
 { "aider": { "start": ["aider"] } }
 ```
+
+### Agents in the desktop session
+
+An agent started over ssh runs in the ssh login, not on the desktop. On a
+Mac it then cannot open windows, capture the screen, or (often) read the
+login keychain. For an agent that must drive desktop programs, set `"gui"`:
+
+```json
+{ "claude-desk": { "start": ["claude", "--session-id", "{session_id}"],
+                   "resume": ["claude", "--resume", "{session_id}"],
+                   "resume_if": "{claude_dir}/projects/*/{session_id}.jsonl",
+                   "ide": "claude", "gui": true } }
+```
+
+Then start the launcher yourself, in a terminal on that machine's desktop:
+
+```bash
+agentmux launcher
+```
+
+From then on, `agentmux new -agent claude-desk` (also over ssh) asks the
+launcher to start the agent. The agent and everything it runs are then in
+the desktop session, with the launcher's environment. Restarts go through
+the launcher too. Without a running launcher, a `gui` agent does not start.
+Stopping the launcher (Ctrl-C) leaves running agents alone.
+
+The launcher listens on a socket only your user can open. A request names
+an existing session and nothing else, so the launcher runs no other
+command. It works on Linux and macOS.
 
 ## Settings
 

@@ -124,3 +124,61 @@ func TestAgentEnvDropsTheLaunchingClaudeSession(t *testing.T) {
 		t.Error("agent environment lost the user's CLAUDE_CODE_USE_BEDROCK")
 	}
 }
+
+func TestAgentArgvGeminiLaunchesAndResumesAgy(t *testing.T) {
+	t.Setenv("AGENTMUX_HOME", t.TempDir())
+	s, err := createSession("gemini", t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, resumed, err := agentArgv(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed || strings.Join(a, " ") != "agy" {
+		t.Fatalf("first launch: argv=%q resumed=%v, want [agy] false", a, resumed)
+	}
+	s.Started = true
+	a, resumed, err = agentArgv(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resumed || strings.Join(a, " ") != "agy --continue" {
+		t.Fatalf("resume: argv=%q resumed=%v, want [agy --continue] true", a, resumed)
+	}
+}
+
+func TestAgentEnvDropsTheLaunchingAgySession(t *testing.T) {
+	t.Setenv("AGENTMUX_HOME", t.TempDir())
+	s, err := createSession("gemini", t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyVars := []string{
+		"ANTIGRAVITY_AGENT",
+		"ANTIGRAVITY_AGENTAPI_EXE",
+		"ANTIGRAVITY_APP_DATA_DIR",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"ANTIGRAVITY_CSRF_TOKEN",
+		"ANTIGRAVITY_LS_ADDRESS",
+		"ANTIGRAVITY_LS_VERSION",
+		"ANTIGRAVITY_PROJECT_ID",
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		"ANTIGRAVITY_SOURCE_METADATA",
+		"ANTIGRAVITY_TRAJECTORY_ID",
+	}
+	for _, k := range agyVars {
+		t.Setenv(k, "parent")
+	}
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	env := strings.Join(agentEnv(s), "\n") + "\n"
+	for _, k := range agyVars {
+		prefix := k + "="
+		if strings.Contains(env, "\n"+prefix) || strings.HasPrefix(env, prefix) {
+			t.Errorf("agent environment still has %s", k)
+		}
+	}
+	if !strings.Contains(env, "GEMINI_API_KEY=test-key\n") {
+		t.Error("agent environment lost the user's GEMINI_API_KEY")
+	}
+}

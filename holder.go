@@ -241,6 +241,12 @@ func (h *holder) serve(conn net.Conn) {
 		}
 		return
 	}
+	if string(payload) == "agy-context" {
+		if h.ide != nil {
+			h.ide.serveAgyContext(conn)
+		}
+		return
+	}
 	attach := string(payload) == "attach"
 	var c *client
 	if attach {
@@ -360,6 +366,18 @@ func agentEnv(s *Session) []string {
 	} {
 		drop[k] = true
 	}
+	// An Antigravity (agy) session sets these for the commands it runs (for
+	// example when an agent runs `agentmux new`), and they belong to that
+	// session's server and conversation. Unrelated user settings such as
+	// GEMINI_API_KEY still pass through.
+	for _, k := range []string{
+		"ANTIGRAVITY_AGENT", "ANTIGRAVITY_AGENTAPI_EXE", "ANTIGRAVITY_APP_DATA_DIR",
+		"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS",
+		"ANTIGRAVITY_LS_VERSION", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		"ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_TRAJECTORY_ID",
+	} {
+		drop[k] = true
+	}
 	orig, fromNvim := os.LookupEnv("AGENTMUX_ORIG_XDG_STATE_HOME")
 	var env []string
 	for _, kv := range os.Environ() {
@@ -405,35 +423,31 @@ func lastLogLine(s *Session, err error) string {
 }
 
 // ensureHolder starts the session's holder if needed and waits for its
-// socket.
+// socket. Agents marked "gui" are started by the launcher (launcher.go).
 func ensureHolder(s *Session) error {
 	if c, err := dialHolder(s); err == nil {
 		c.Close()
 		return nil
 	}
-	exe, err := os.Executable()
+	cfg, err := agentConfig(s.Agent)
 	if err != nil {
 		return err
 	}
-	logf, err := os.OpenFile(s.Path("holder.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
+	// done reports the holder's exit when this process started it. With
+	// the launcher it stays nil, and only the socket wait below applies.
+	var done chan error
+	if cfg.GUI {
+		if err := askLauncher(s); err != nil {
+			return err
+		}
+	} else {
+		cmd, err := startHolderProcess(s)
+		if err != nil {
+			return err
+		}
+		done = make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
 	}
-	defer logf.Close()
-	devnull, err := os.Open(os.DevNull)
-	if err != nil {
-		return err
-	}
-	defer devnull.Close()
-	cmd := exec.Command(exe, "holder", s.ID)
-	cmd.Dir = s.Cwd
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, logf, logf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	var exited error
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

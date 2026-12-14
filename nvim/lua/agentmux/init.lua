@@ -1478,6 +1478,9 @@ local function handoff(line)
     f:write(line .. '\n')
     f:close()
   end
+  -- ngam asks before nvim quits (its 'ngam_quit' autocommands), but this
+  -- quit is already decided.
+  pcall(api.nvim_del_augroup_by_name, 'ngam_quit')
   vim.cmd('qall!')
 end
 

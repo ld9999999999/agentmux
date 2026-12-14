@@ -21,8 +21,13 @@ type AgentConfig struct {
 	// file, which shows the agent saved a conversation to resume.
 	ResumeIf string `json:"resume_if,omitempty"`
 	// IDE names the editor protocol the agent uses, if any: "claude"
-	// (Claude Code's IDE protocol) or "pi" (the pi-ide extension).
+	// (Claude Code's IDE protocol), "pi" (the pi-ide extension), or "agy"
+	// (Antigravity CLI via its PreInvocation hook plugin).
 	IDE string `json:"ide,omitempty"`
+	// GUI makes the agent run in the desktop session: `agentmux launcher`,
+	// started in a terminal on the desktop, starts its holder. Without a
+	// running launcher, the session does not start.
+	GUI bool `json:"gui,omitempty"`
 }
 
 var builtinAgents = map[string]AgentConfig{
@@ -34,10 +39,11 @@ var builtinAgents = map[string]AgentConfig{
 		ResumeIf: "{claude_dir}/projects/*/{session_id}.jsonl",
 		IDE:      "claude",
 	},
-	// codex and gemini pick their own session ids, so resume picks the
-	// most recent conversation in this directory.
+	// codex and gemini (agy) pick their own session ids, so resume picks
+	// the most recent conversation in this directory.
 	"codex":  {Start: []string{"codex"}, Resume: []string{"codex", "resume", "--last"}},
-	"gemini": {Start: []string{"gemini"}},
+	"gemini": {Start: []string{"agy"}, Resume: []string{"agy", "--continue"}, IDE: "agy"},
+	"agy":    {Start: []string{"agy"}, Resume: []string{"agy", "--continue"}, IDE: "agy"},
 	// pi --session-id opens that conversation and creates it if needed, so
 	// one command both starts and resumes (pi 1.4 and later).
 	// With the pi-ide extension installed, pi also sees the editor.

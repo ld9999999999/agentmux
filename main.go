@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -42,6 +43,9 @@ const usage = `usage: agentmux <command> [args]
   r, restart <session>    stop the agent; it resumes on next cli or attach
   d, delete [-force] <session>...
                           stop everything and remove the session
+  launcher                start the holders of "gui" agents from this
+                          terminal, so they run in its login session (run
+                          it on the desktop; see README)
 
 <session> is an id, an id prefix, or a name. Inside a session (the agent or
 its editor), it defaults to that session.
@@ -83,8 +87,12 @@ func main() {
 		err = withSession(args, 1, func(s *Session, _ []string) error { killHolder(s); return nil })
 	case "delete":
 		err = cmdDelete(args)
+	case "launcher":
+		err = cmdLauncher(args)
 	case "holder":
 		err = runHolder(strings.Join(args, ""))
+	case "agy-hook":
+		err = cmdAgyHook(os.Stdin, os.Stdout)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -110,16 +118,64 @@ func withSession(args []string, want int, f func(*Session, []string) error) erro
 	return f(s, args)
 }
 
+// readConfig reads from $AGENTMUX_HOME/agentmux.conf (default ~/.agentmux/agentmux.conf)
+// and returns key:value pairs.
+func readConfig() map[string]string {
+	f, err := os.Open(filepath.Join(home(), "agentmux.conf"))
+	if err != nil {
+		return make(map[string]string)
+	}
+	defer f.Close()
+
+	res := make(map[string]string)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+
+		res[strings.TrimSpace(key)] = strings.TrimSpace(val)
+	}
+	return res
+}
+
 func cmdNew(args []string) error {
 	fl := flag.NewFlagSet("new", flag.ExitOnError)
-	agent := fl.String("agent", "claude", "agent to run")
+	agent := fl.String("agent", "", "agent to run")
 	name := fl.String("name", "", "session name")
 	cwd := fl.String("cwd", "", "working directory (default: current)")
 	detached := fl.Bool("detached", false, "only create it; do not open the editor")
 	fl.Parse(args)
+
+	if agent == nil || *agent == "" {
+		// Chosen agent is in ~/.agentmux/agentmux.conf, overridden with AGENTMUX_AGENT
+		// and fallback to claude.
+		ag := os.Getenv("AGENTMUX_AGENT")
+		if ag == "" {
+			ag = readConfig()["agent"]
+		}
+		if ag == "" {
+			ag = "claude"
+		}
+
+		agent = &ag
+	}
+
 	dir := *cwd
 	if dir == "" {
 		dir, _ = os.Getwd()
+	}
+	// A "gui" agent needs the launcher. Check before the session exists,
+	// so a refused start leaves nothing behind.
+	if cfg, err := agentConfig(*agent); err == nil && cfg.GUI && !launcherRunning() {
+		return fmt.Errorf("agent %q runs in the desktop session, and no launcher is running: "+
+			"start `agentmux launcher` in a terminal on this machine's desktop", *agent)
 	}
 	s, err := createSession(*agent, dir, *name)
 	if err != nil {

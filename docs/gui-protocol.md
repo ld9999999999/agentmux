@@ -145,7 +145,7 @@ for config that should differ between the two.
   serve has nvim save its snapshot first, so the next open, in a GUI or a
   terminal, restores the same files, cursors and unsaved changes.
 - `:AgentSession detach` or `:qa` in nvim ends it from the other side:
-  `editor_exit`, then `bye`.
+  `editor_exit`, then `bye`. (ngam catches `:qa` in nvim and asks first.)
 - `:AgentSession switch`, `new` and `delete` hand off: `editor_exit`, then
   `session` for the next session on the same connection. When the next
   session is open in another GUI, serve sends `error` and opens the

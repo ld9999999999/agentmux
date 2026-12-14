@@ -99,7 +99,9 @@ second opens that session directly.
 | `-window x,y,w,h[,max]` | Place and size the window, in points; `,max` maximizes it |
 | `-serve "CMD"` | Use this command to serve the session |
 
-Closing the window leaves the agent running. If an ssh connection drops or
+Closing the window leaves the agent running. Quitting nvim (`:qa`, or `:q`
+in the last window) asks whether to close ngam; the session stays in
+agentmux either way. If an ssh connection drops or
 hangs, choose **Reconnect** in the ngam menu (or on the setup screen) to
 open the session again.
 
