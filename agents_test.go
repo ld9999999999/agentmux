@@ -127,24 +127,28 @@ func TestAgentEnvDropsTheLaunchingClaudeSession(t *testing.T) {
 
 func TestAgentArgvGeminiLaunchesAndResumesAgy(t *testing.T) {
 	t.Setenv("AGENTMUX_HOME", t.TempDir())
-	s, err := createSession("gemini", t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, resumed, err := agentArgv(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resumed || strings.Join(a, " ") != "agy" {
-		t.Fatalf("first launch: argv=%q resumed=%v, want [agy] false", a, resumed)
-	}
-	s.Started = true
-	a, resumed, err = agentArgv(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !resumed || strings.Join(a, " ") != "agy --continue" {
-		t.Fatalf("resume: argv=%q resumed=%v, want [agy --continue] true", a, resumed)
+	for _, agent := range []string{"gemini", "agy"} {
+		s, err := createSession(agent, t.TempDir(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, resumed, err := agentArgv(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStart := `agy --settings {"altScreenMode":"always"}`
+		if resumed || strings.Join(a, " ") != wantStart {
+			t.Fatalf("%s first launch: argv=%q resumed=%v, want %q false", agent, a, resumed, wantStart)
+		}
+		s.Started = true
+		a, resumed, err = agentArgv(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantResume := `agy --continue --settings {"altScreenMode":"always"}`
+		if !resumed || strings.Join(a, " ") != wantResume {
+			t.Fatalf("%s resume: argv=%q resumed=%v, want %q true", agent, a, resumed, wantResume)
+		}
 	}
 }
 

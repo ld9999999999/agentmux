@@ -21,6 +21,7 @@ package ngam
 import "core:fmt"
 import "core:strings"
 import mu "vendor:microui"
+import sdl "vendor:sdl3"
 
 Menu :: struct {
 	open: bool,
@@ -167,7 +168,7 @@ menu_do :: proc(app: ^App, it: Menu_Item) {
 	case .Download:
 		download_start(app, m.path)
 	case .Open_Folder:
-		reveal(m.path, m.dir)
+		reveal(app.window_id, m.path, m.dir)
 	case .Copy_Path:
 		clipboard_set(m.path)
 		show_toast(app, "Copied the path.")
@@ -179,15 +180,15 @@ menu_do :: proc(app: ^App, it: Menu_Item) {
 // reveal shows a local file in the file manager: selected in its folder
 // in Finder, or its folder opened elsewhere. A folder opens itself.
 @(private = "file")
-reveal :: proc(path: string, dir: bool) {
+reveal :: proc(window_id: sdl.WindowID, path: string, dir: bool) {
 	when ODIN_OS == .Darwin {
 		if dir {
-			job_start(.Open_Url, {"open", path})
+			job_start(.Open_Url, {"open", path}, window_id = window_id)
 		} else {
-			job_start(.Open_Url, {"open", "-R", path})
+			job_start(.Open_Url, {"open", "-R", path}, window_id = window_id)
 		}
 	} else {
-		job_start(.Open_Url, {"xdg-open", dir ? path : path[:max(strings.last_index_byte(path, '/'), 1)]})
+		job_start(.Open_Url, {"xdg-open", dir ? path : path[:max(strings.last_index_byte(path, '/'), 1)]}, window_id = window_id)
 	}
 }
 

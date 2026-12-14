@@ -38,21 +38,47 @@ options:
                      whether it is maximized (used to restore windows)
 `
 
+// State holds process-wide state shared across all open windows.
+State :: struct {
+	ctx:             runtime.Context, // for SDL's event watch callback
+	settings:        Settings,
+	serve_cmd:       string, // -serve or $NGAM_SERVE, if given
+	cli_font_path:   string, // -font, if given
+	cli_font_size:   f32, // -size, if > 0
+	alt_is_meta:     bool, // -option-as-meta (default true off macOS)
+
+	wake_event:      u32, // serve's frames or a preview fetch are waiting
+	settings_event:  u32, // the macOS menu's Settings… was chosen
+	reconnect_event: u32, // the macOS menu's Reconnect was chosen
+	new_win_event:   u32, // the macOS menu's File → New Window was chosen
+
+	fonts:           []Font_Family, // scanned monospace fonts, shared by all Setup screens
+	fonts_scanning:  bool,
+
+	windows:         [dynamic]^App,
+	active:          ^App, // the focused (or most recently focused) window
+	next_win_num:    int, // unique number per window, for window restore records
+	quit_all:        bool, // Cmd-Q / SDL_EVENT_QUIT / SIGTERM: close every window
+	exit_code:       int,
+}
+
+g: State
+
 App :: struct {
-	ctx:         runtime.Context, // for SDL's event watch callback
+	ctx:         runtime.Context, // for C callbacks (ghostty)
 	window:      ^sdl.Window,
+	window_id:   sdl.WindowID,
+	win_num:     int, // unique within this process, for windows/<pid>-<n>.json
 	rd:          Renderer,
 	font:        Font, // the editor font
 	font_spec:   Font_Spec,
 	font_size:   f32,
 	ui:          Ui,
 	density:     f32, // pixels per point
-	quit_ask:    Quit_Ask, // nvim was asked to quit: close ngam? (quitask.odin)
-	settings:    Settings,
+	quit_ask:    Quit_Ask, // nvim was asked to quit: close window? (quitask.odin)
+	settings:    ^Settings, // points to &g.settings
 	dark:        bool, // the theme in use
-	wake_event:  u32, // serve's frames or a preview fetch are waiting
-	settings_event: u32, // the macOS menu's Settings… was chosen
-	reconnect_event: u32, // the macOS menu's Reconnect was chosen
+	wake_event:  u32, // copy of g.wake_event
 
 	// The open session. link is set only while a session is open.
 	grid:        Grid,
@@ -60,7 +86,7 @@ App :: struct {
 	link:        ^Link,
 	session:     Session,
 	host:        string, // the host the session is served from; "" is this machine
-	cli_session: bool, // opened from the command line: quit when it ends
+	cli_session: bool, // opened from the command line: close window when it ends
 	editor_up:   bool, // the session's editor started, so its end is a quit
 	// The session Reconnect opens again: the last one opened, kept after
 	// its link ends.
@@ -80,7 +106,7 @@ App :: struct {
 	editor_cell: [3]int, // the cell it was last reported at (grid, row, col)
 	drawing:     bool, // inside pump; the event watch must not re-enter
 	need_draw:   bool,
-	quit:        bool,
+	quit:        bool, // this window is closing
 	toast:       string, // a short message at the bottom of the window
 	toast_until: time.Tick,
 
@@ -92,7 +118,7 @@ App :: struct {
 	sessions:    Sessions_View,
 	menu:        Menu, // the side panel's right-click menu
 	quick:       Quick_Open,
-	preview:     Preview_Server,
+	preview:     ^Preview_Server,
 	agent:       Agent,
 	editbar:     Editbar, // the toolbar above the editor, and the blame card
 	focus:       Focus, // which pane gets the keyboard
@@ -120,15 +146,12 @@ main :: proc() {
 	if sock := os.get_env(ASKPASS_ENV, context.temp_allocator); sock != "" {
 		os.exit(askpass_client(sock))
 	}
-	app := new(App)
-	app.ctx = context
-	app.settings = settings_load()
-	app.input.alt_is_meta = ODIN_OS != .Darwin
-	app.serve_cmd = os.get_env("NGAM_SERVE", context.allocator)
-	app.font_size = app.settings.font_size
-	font_path := ""
+	g.ctx = context
+	g.settings = settings_load()
+	g.alt_is_meta = ODIN_OS != .Darwin
+	g.serve_cmd = os.get_env("NGAM_SERVE", context.allocator)
 	session := ""
-	host := app.settings.host
+	host := g.settings.host
 	place: Window_Record
 	has_place := false
 	fresh := false // -new
@@ -140,14 +163,14 @@ main :: proc() {
 		switch {
 		case a == "-serve" && has_value:
 			i += 1
-			app.serve_cmd = args[i]
+			g.serve_cmd = args[i]
 		case a == "-host" && has_value:
 			i += 1
 			host = args[i] == "local" ? "" : args[i]
 			host_given = true
 		case a == "-font" && has_value:
 			i += 1
-			font_path = args[i]
+			g.cli_font_path = args[i]
 		case a == "-size" && has_value:
 			i += 1
 			size, ok := strconv.parse_f32(args[i])
@@ -155,7 +178,7 @@ main :: proc() {
 				fmt.eprintln("ngam: bad -size", args[i])
 				os.exit(2)
 			}
-			app.font_size = size
+			g.cli_font_size = size
 		case a == "-window" && has_value:
 			i += 1
 			p, ok := parse_window_spec(args[i])
@@ -167,7 +190,7 @@ main :: proc() {
 		case a == "-new":
 			fresh = true
 		case a == "-option-as-meta":
-			app.input.alt_is_meta = true
+			g.alt_is_meta = true
 		case a == "-h" || a == "-help" || a == "--help":
 			fmt.print(USAGE)
 			os.exit(0)
@@ -182,14 +205,10 @@ main :: proc() {
 		fmt.eprintln("ngam: -new starts without a session; leave out", session)
 		os.exit(2)
 	}
-	if font_path != "" {
-		spec, ok := font_spec_from_file(font_path)
-		if !ok {
+	if g.cli_font_path != "" {
+		if _, ok := font_spec_from_file(g.cli_font_path, context.temp_allocator); !ok {
 			os.exit(2)
 		}
-		app.font_spec = spec
-	} else {
-		app.font_spec = settings_font_spec(&app.settings)
 	}
 
 	signals_block()
@@ -198,107 +217,344 @@ main :: proc() {
 		os.exit(1)
 	}
 	signals_watch()
-	app.wake_event = sdl.RegisterEvents(1)
+	g.wake_event = sdl.RegisterEvents(1)
+	g.settings_event = sdl.RegisterEvents(1)
+	g.reconnect_event = sdl.RegisterEvents(1)
+	g.new_win_event = sdl.RegisterEvents(1)
 	jobs_init()
 	askpass_init()
+	mac_menu_init(g.settings_event, g.reconnect_event, g.new_win_event)
+	_ = sdl.AddEventWatch(live_resize_watch, nil)
+	test_script_start()
+
+	// Started with no session: reopen the windows that were open when ngam
+	// last quit, if the settings ask for it.
+	opened := false
+	if session == "" && g.serve_cmd == "" && g.settings.restore_sessions && !fresh {
+		restored := windows_restore()
+		for r in restored {
+			if create_window(r.host, r.session, r, has_place = true, cli_session = true) != nil {
+				opened = true
+			}
+		}
+	}
+	if !opened {
+		if create_window(host, session, place, has_place, cli_session = session != "", host_given = host_given) == nil {
+			os.exit(1)
+		}
+	}
+
+	for len(g.windows) > 0 && !g.quit_all {
+		ev: sdl.Event
+		timeout := loop_timeout_all()
+		got := timeout < 0 ? sdl.WaitEvent(&ev) : sdl.WaitEventTimeout(&ev, timeout)
+		if got {
+			dispatch_event(&ev)
+			for !g.quit_all && sdl.PollEvent(&ev) {
+				dispatch_event(&ev)
+			}
+		}
+		if g.quit_all {
+			break
+		}
+		close_pending_windows()
+		if len(g.windows) == 0 {
+			break
+		}
+		for i := 0; i < len(g.windows); i += 1 {
+			w := g.windows[i]
+			panel_tick(w)
+			if w.toast != "" && time.tick_since(w.toast_until) >= 0 {
+				delete(w.toast)
+				w.toast = ""
+				w.need_draw = true
+			}
+			pump(w)
+		}
+		close_pending_windows()
+		free_all(context.temp_allocator)
+	}
+
+	// Record every open window before closing them so a restore brings all
+	// of them back together. Then hide all windows and close each session's
+	// serve cleanly (saving nvim snapshots; agents keep running in holders).
+	for w in g.windows {
+		window_record_save(w, force = true)
+		_ = sdl.HideWindow(w.window)
+	}
+	for len(g.windows) > 0 {
+		w := g.windows[len(g.windows) - 1]
+		was_cli := w.cli_session
+		code := destroy_window(w, save_record = false)
+		if len(g.windows) == 0 && was_cli {
+			g.exit_code = code
+		}
+	}
+	sdl.RemoveEventWatch(live_resize_watch, nil)
+	sdl.Quit()
+	askpass_stop()
+	// If serve failed (for example, the session is missing), ngam exits
+	// with its code.
+	os.exit(g.exit_code)
+}
+
+// ---- Windows ----
+
+active_window :: proc() -> ^App {
+	if g.active != nil {
+		return g.active
+	}
+	if len(g.windows) > 0 {
+		return g.windows[len(g.windows) - 1]
+	}
+	return nil
+}
+
+find_window_by_id :: proc(id: sdl.WindowID) -> ^App {
+	if id == 0 {
+		return nil
+	}
+	for w in g.windows {
+		if w.window_id == id {
+			return w
+		}
+	}
+	return nil
+}
+
+// find_window_for_session returns an open window already showing (host, session),
+// skipping skip if given. Each window holds a unique session.
+find_window_for_session :: proc(host, session: string, skip: ^App = nil) -> ^App {
+	if session == "" {
+		return nil
+	}
+	for w in g.windows {
+		if w == skip || w.link == nil || w.host != host {
+			continue
+		}
+		if (w.session.id != "" && (w.session.id == session || w.session.name == session)) ||
+		   (w.session.id == "" && w.last_session == session) {
+			return w
+		}
+	}
+	return nil
+}
+
+focus_window :: proc(w: ^App) {
+	if w == nil {
+		return
+	}
+	if .MINIMIZED in sdl.GetWindowFlags(w.window) {
+		_ = sdl.RestoreWindow(w.window)
+	}
+	_ = sdl.RaiseWindow(w.window)
+	g.active = w
+	w.need_draw = true
+}
+
+mark_all_windows_dirty :: proc() {
+	for w in g.windows {
+		w.need_draw = true
+	}
+}
+
+// create_window opens a new SDL window. With session == "", it presents the
+// Setup screen on the Sessions tab.
+create_window :: proc(host, session: string, place: Window_Record = {}, has_place := false, cli_session := false, host_given := false) -> ^App {
+	app := new(App)
+	app.ctx = g.ctx
+	app.settings = &g.settings
+	app.wake_event = g.wake_event
+	app.serve_cmd = g.serve_cmd
+	app.input.alt_is_meta = g.alt_is_meta
+	app.font_size = g.cli_font_size > 0 ? g.cli_font_size : g.settings.font_size
+	if g.cli_font_path != "" {
+		spec, ok := font_spec_from_file(g.cli_font_path)
+		if !ok {
+			free(app)
+			return nil
+		}
+		app.font_spec = spec
+	} else {
+		app.font_spec = settings_font_spec(app.settings)
+	}
+	g.next_win_num += 1
+	app.win_num = g.next_win_num
+
 	if !sdl.CreateWindowAndRenderer("ngam", 1200, 760, {.RESIZABLE, .HIGH_PIXEL_DENSITY, .HIDDEN}, &app.window, &app.rd.r) {
 		fmt.eprintln("ngam: cannot open a window:", sdl.GetError())
-		os.exit(1)
+		free(app)
+		return nil
 	}
+	app.window_id = sdl.GetWindowID(app.window)
 	set_app_icon(app.window)
 	_ = sdl.SetRenderVSync(app.rd.r, 1)
-	app.settings_event = sdl.RegisterEvents(1)
-	app.reconnect_event = sdl.RegisterEvents(1)
-	mac_menu_init(app.settings_event, app.reconnect_event)
 	app.density = sdl.GetWindowPixelDensity(app.window)
 	if !load_editor_font(app) {
-		os.exit(1)
+		sdl.DestroyRenderer(app.rd.r)
+		sdl.DestroyWindow(app.window)
+		free(app)
+		return nil
 	}
 	ui_init(&app.ui)
 	ui_load_fonts(&app.ui, app.rd.r, app.density)
 	apply_theme(app)
 	grid_init(&app.grid)
 	panel_init(app)
-	agent_init(app)
+	if !agent_init(app) {
+		panel_destroy(app)
+		grid_destroy(&app.grid)
+		ui_destroy(&app.ui)
+		font_destroy(&app.font)
+		sdl.DestroyRenderer(app.rd.r)
+		sdl.DestroyWindow(app.window)
+		free(app)
+		return nil
+	}
 	if sc, ok := parse_shortcut(app.settings.agent_focus_key); ok {
 		app.input.focus_key = sc
-	} else if app.settings.agent_focus_key != "" {
+	} else if app.settings.agent_focus_key != "" && len(g.windows) == 0 {
 		fmt.eprintln("ngam: ignoring the agent_focus_key setting:", app.settings.agent_focus_key)
 	}
 	setup_init(app)
+	app.preview = new(Preview_Server)
 	preview_apply(app)
-	// Started with no session: reopen the windows that were open when ngam
-	// last quit, if the settings ask for it. This window takes the first.
-	if session == "" && app.serve_cmd == "" && app.settings.restore_sessions && !fresh {
-		if r, ok := windows_restore(app); ok {
-			session, host = strings.clone(r.session), strings.clone(r.host)
-			place, has_place = r, true
-		}
-	}
+
 	if has_place {
 		window_place(app, place)
+	} else if prev := active_window(); prev != nil {
+		// Cascade a new window slightly down and right from the active window.
+		px, py, pw, ph: i32
+		_ = sdl.GetWindowPosition(prev.window, &px, &py)
+		_ = sdl.GetWindowSize(prev.window, &pw, &ph)
+		if pw >= 200 && ph >= 150 {
+			_ = sdl.SetWindowSize(app.window, pw, ph)
+		}
+		nx, ny := px + 28, py + 28
+		if sdl.GetDisplayForPoint(sdl.Point{nx + 20, ny + 20}) != 0 {
+			_ = sdl.SetWindowPosition(app.window, nx, ny)
+		}
 	}
 	_ = sdl.ShowWindow(app.window)
 	if has_place && place.maximized {
 		_ = sdl.MaximizeWindow(app.window)
 	}
 	_ = sdl.StartTextInput(app.window)
+	_ = sdl.RaiseWindow(app.window)
 	app.focused = .INPUT_FOCUS in sdl.GetWindowFlags(app.window)
-	_ = sdl.AddEventWatch(live_resize_watch, app)
-	test_script_start()
+
+	append(&g.windows, app)
+	g.active = app
 
 	if session != "" {
-		app.cli_session = true
+		app.cli_session = cli_session
 		if !open_session(app, host, session) {
-			setup_show(app) // with the reason in its status
+			setup_show(app, .Sessions) // with the reason in its status
 		}
 	} else {
 		if host_given {
 			// -new -host H: list H's sessions.
 			field_set(&app.setup.host, host)
 		}
-		setup_show(app)
+		setup_show(app, .Sessions)
 	}
 	app.need_draw = true
+	return app
+}
 
-	for !app.quit {
-		ev: sdl.Event
-		timeout := loop_timeout(app)
-		got := timeout < 0 ? sdl.WaitEvent(&ev) : sdl.WaitEventTimeout(&ev, timeout)
-		if got {
-			handle_event(app, &ev)
-			for !app.quit && sdl.PollEvent(&ev) {
-				handle_event(app, &ev)
-			}
-		}
-		panel_tick(app)
-		if app.toast != "" && time.tick_since(app.toast_until) >= 0 {
-			delete(app.toast)
-			app.toast = ""
-			app.need_draw = true
-		}
-		pump(app)
-		free_all(context.temp_allocator)
+// open_new_window opens a new window presenting the session setup view.
+open_new_window :: proc() -> ^App {
+	return create_window(g.settings.host, "")
+}
+
+// open_session_in_new_window focuses an existing window if (host, session)
+// is already open, or opens a new window for it.
+open_session_in_new_window :: proc(host, session: string) -> ^App {
+	if other := find_window_for_session(host, session); other != nil {
+		focus_window(other)
+		return other
 	}
+	return create_window(host, session)
+}
 
-	// Record when this window closed, so a restore can bring it back with
-	// the other windows that close at about the same time. Then closing
-	// serve's stdin ends the session's editor: serve has nvim save its
-	// snapshot, then nvim and serve exit. The agent keeps running in its
-	// holder.
-	window_record_save(app, force = true)
+// destroy_window closes app's session, frees its resources, and removes it
+// from g.windows. It returns serve's exit code if a session was open.
+destroy_window :: proc(app: ^App, save_record: bool) -> int {
+	if save_record {
+		window_record_save(app, force = true)
+	} else if !g.quit_all {
+		window_record_drop(app)
+	}
 	_ = sdl.HideWindow(app.window)
 	code := 0
 	if app.link != nil {
 		code = close_session(app)
 	}
-	preview_stop(&app.preview)
-	sdl.RemoveEventWatch(live_resize_watch, app)
-	sdl.Quit()
-	askpass_stop()
-	// If serve failed (for example, the session is missing), ngam exits
-	// with its code.
-	os.exit(code)
+	preview_destroy(app.preview)
+	app.preview = nil
+	agent_destroy(app)
+	panel_destroy(app)
+	explorer_destroy(&app.explorer)
+	git_destroy(&app.git)
+	free_session_infos(app.sessions.list)
+	delete(app.sessions.error)
+	setup_destroy(&app.setup)
+	grid_destroy(&app.grid)
+	ui_destroy(&app.ui)
+	font_destroy(&app.font)
+	delete(app.rd.vertices)
+	delete(app.rd.indices)
+	sdl.DestroyRenderer(app.rd.r)
+	sdl.DestroyWindow(app.window)
+	delete(app.host)
+	delete(app.last_host)
+	delete(app.last_session)
+	delete(app.toast)
+	delete(app.window_record.host)
+	delete(app.window_record.session)
+	delete(app.frames)
+
+	for w, i in g.windows {
+		if w == app {
+			ordered_remove(&g.windows, i)
+			break
+		}
+	}
+	if g.active == app {
+		g.active = nil
+		for w in g.windows {
+			if w.focused {
+				g.active = w
+				break
+			}
+		}
+		if g.active == nil && len(g.windows) > 0 {
+			g.active = g.windows[len(g.windows) - 1]
+		}
+		if g.active != nil && askpass_open() {
+			g.active.need_draw = true
+		}
+	}
+	free(app)
+	mark_all_windows_dirty()
+	return code
+}
+
+// close_pending_windows closes any window whose quit flag is set.
+close_pending_windows :: proc() {
+	for i := len(g.windows) - 1; i >= 0; i -= 1 {
+		w := g.windows[i]
+		if !w.quit {
+			continue
+		}
+		// Keep the restore record if this is the last remaining window.
+		save := len(g.windows) == 1
+		was_cli := w.cli_session
+		code := destroy_window(w, save_record = save)
+		if len(g.windows) == 0 && was_cli && g.exit_code == 0 {
+			g.exit_code = code
+		}
+	}
 }
 
 // load_editor_font loads the editor font at the current size and density.
@@ -332,6 +588,46 @@ apply_theme :: proc(app: ^App) {
 	ui_set_theme(&app.ui, dark)
 	nvim_set_background(app, dark)
 	app.need_draw = true
+}
+
+// apply_theme_all updates the theme on every open window.
+apply_theme_all :: proc() {
+	for w in g.windows {
+		apply_theme(w)
+	}
+}
+
+// font_changed_all reloads the editor font and resizes every open window.
+font_changed_all :: proc() {
+	spec := settings_font_spec(&g.settings)
+	for w in g.windows {
+		w.font_spec = spec
+		w.font_size = g.settings.font_size
+		_ = load_editor_font(w)
+		resize_editor(w)
+	}
+}
+
+// ext_reattach_all reattaches nvim UI extensions on every open window.
+ext_reattach_all :: proc() {
+	for w in g.windows {
+		ext_reattach(w)
+	}
+}
+
+// smooth_scroll_all updates smooth scrolling on every open window.
+smooth_scroll_all :: proc() {
+	on := g.settings.native_ui && g.settings.smooth_scroll
+	for w in g.windows {
+		w.grid.smooth = on
+	}
+}
+
+// preview_apply_all applies preview server settings to every open window.
+preview_apply_all :: proc() {
+	for w in g.windows {
+		preview_apply(w)
+	}
 }
 
 // show_toast shows msg at the bottom of the window for a few seconds.
@@ -378,8 +674,13 @@ ssh_command :: proc(app: ^App, host: string) -> []string {
 }
 
 // open_session ends the open session, if any, and serves session from
-// host.
+// host. Each window holds a unique session.
 open_session :: proc(app: ^App, host, session: string, takeover := false) -> bool {
+	if other := find_window_for_session(host, session, skip = app); other != nil {
+		focus_window(other)
+		setup_set_status(app, fmt.tprintf("%s is already open in another window.", session))
+		return false
+	}
 	if app.link != nil {
 		close_session(app)
 	}
@@ -397,7 +698,7 @@ open_session :: proc(app: ^App, host, session: string, takeover := false) -> boo
 	grid_clear_all(&app.grid)
 	_ = sdl.SetWindowTitle(app.window, fmt.ctprintf("ngam: %s", session))
 	app.setup_open = false
-	app.need_draw = true
+	mark_all_windows_dirty()
 	return true
 }
 
@@ -417,13 +718,13 @@ close_session :: proc(app: ^App) -> int {
 	delete(app.session.cwd)
 	delete(app.session.agent)
 	app.session = {}
-	preview_set_root(&app.preview, "")
+	preview_set_root(app.preview, "")
 	explorer_reset(&app.explorer)
 	git_reset(&app.git)
 	agent_session_closed(app)
 	app.editor_btn = ""
 	_ = sdl.SetWindowTitle(app.window, "ngam")
-	app.need_draw = true
+	mark_all_windows_dirty()
 	return code
 }
 
@@ -442,11 +743,15 @@ session_ended :: proc(app: ^App) {
 		return
 	}
 	window_record_drop(app) // its session ended, so a restore skips this window
-	// A session from the command line quits ngam when its editor closes.
-	// If the editor never started (nvim is missing, say), ngam stays on the
+	// A session from the command line closes this window when its editor closes.
+	// If the editor never started (nvim is missing, say), the window stays on the
 	// setup screen to show why.
 	if app.cli_session && app.editor_up {
-		os.exit(code)
+		if len(g.windows) == 1 {
+			g.exit_code = code
+		}
+		app.quit = true
+		return
 	}
 	app.cli_session = false
 	if app.setup.status == "" {
@@ -502,34 +807,93 @@ settings_toggle :: proc(app: ^App) {
 
 // ---- Events ----
 
-handle_event :: proc(app: ^App, ev: ^sdl.Event) {
-	if u32(ev.type) == app.wake_event {
-		return // frames or fetches are waiting; pump handles them
+// dispatch_event handles process-wide events and routes window events to
+// the matching window.
+dispatch_event :: proc(ev: ^sdl.Event) {
+	if u32(ev.type) == g.wake_event {
+		return // frames or fetches are waiting; pump handles all windows
 	}
-	if u32(ev.type) == app.reconnect_event {
-		reconnect(app)
+	if u32(ev.type) == g.new_win_event {
+		open_new_window()
 		return
 	}
-	if u32(ev.type) == app.settings_event {
-		settings_toggle(app)
+	if u32(ev.type) == g.reconnect_event {
+		if app := active_window(); app != nil {
+			reconnect(app)
+		}
+		return
+	}
+	if u32(ev.type) == g.settings_event {
+		if app := active_window(); app != nil {
+			settings_toggle(app)
+		}
 		return
 	}
 	if u32(ev.type) == job_event {
 		j := (^Job)(ev.user.data1)
-		job_done(app, j)
+		if j.kind == .Font_Scan {
+			g.fonts_scanning = false
+			g.fonts = j.fonts
+			mark_all_windows_dirty()
+		} else if app := find_window_by_id(j.window_id); app != nil {
+			job_done(app, j)
+			app.need_draw = true
+		}
 		job_free(j)
-		app.need_draw = true
 		return
 	}
-	if askpass_handle_event(app, ev) {
+	if askpass_handle_event(active_window(), ev) {
 		return
 	}
-	if test_script_event(app, ev) {
+	if test_script_event(active_window(), ev) {
 		return
 	}
+	#partial switch ev.type {
+	case .QUIT:
+		g.quit_all = true
+		return
+	case .SYSTEM_THEME_CHANGED:
+		apply_theme_all()
+		return
+	}
+	if app := find_window_by_id(event_window_id(ev)); app != nil {
+		handle_event(app, ev)
+	}
+}
+
+@(private = "file")
+event_window_id :: proc(ev: ^sdl.Event) -> sdl.WindowID {
+	#partial switch ev.type {
+	case .WINDOW_CLOSE_REQUESTED,
+	     .WINDOW_PIXEL_SIZE_CHANGED,
+	     .WINDOW_DISPLAY_SCALE_CHANGED,
+	     .WINDOW_EXPOSED,
+	     .WINDOW_MOVED,
+	     .WINDOW_RESIZED,
+	     .WINDOW_MAXIMIZED,
+	     .WINDOW_RESTORED,
+	     .WINDOW_FOCUS_GAINED,
+	     .WINDOW_FOCUS_LOST,
+	     .WINDOW_MOUSE_LEAVE:
+		return ev.window.windowID
+	case .MOUSE_MOTION:
+		return ev.motion.windowID
+	case .MOUSE_BUTTON_DOWN, .MOUSE_BUTTON_UP:
+		return ev.button.windowID
+	case .MOUSE_WHEEL:
+		return ev.wheel.windowID
+	case .KEY_DOWN, .KEY_UP:
+		return ev.key.windowID
+	case .TEXT_INPUT:
+		return ev.text.windowID
+	}
+	return 0
+}
+
+handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 	ctx := &app.ui.ctx
 	#partial switch ev.type {
-	case .QUIT, .WINDOW_CLOSE_REQUESTED:
+	case .WINDOW_CLOSE_REQUESTED:
 		app.quit = true
 	case .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED:
 		on_resize(app)
@@ -537,10 +901,21 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.need_draw = true
 	case .WINDOW_MOVED, .WINDOW_RESIZED, .WINDOW_MAXIMIZED, .WINDOW_RESTORED:
 		window_record_save(app)
-	case .SYSTEM_THEME_CHANGED:
-		apply_theme(app)
+	case .WINDOW_MOUSE_LEAVE:
+		if app.panel.over_edge || app.agent.over_divider {
+			app.panel.over_edge = false
+			app.agent.over_divider = false
+			_ = sdl.SetCursor(app.panel.cursor_arrow)
+		}
 	case .WINDOW_FOCUS_GAINED, .WINDOW_FOCUS_LOST:
 		app.focused = ev.type == .WINDOW_FOCUS_GAINED
+		if app.focused {
+			prev := g.active
+			g.active = app
+			if prev != nil && prev != app && askpass_open() {
+				prev.need_draw = true
+			}
+		}
 		nvim_ui_set_focus(app, app.focused)
 		if app.focused {
 			panel_focus_gained(app)
@@ -567,7 +942,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.mouse = {i32(ev.button.x * app.density), i32(ev.button.y * app.density)}
 		app.click_mods = sdl.GetModState()
 		app.click_count = int(ev.button.clicks)
-		if askpass_open() || quit_ask_open(app) || ((app.menu.open || app.quick.open) && !app.setup_open) {
+		if (askpass_open() && askpass_is_target(app)) || quit_ask_open(app) || ((app.menu.open || app.quick.open) && !app.setup_open) {
 			// The menu or quick open takes the click; one outside closes it.
 			if b, ok := ui_mouse_button(ev.button.button); ok {
 				ui_frame_now(app)
@@ -622,7 +997,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.need_draw = true
 	case .MOUSE_WHEEL:
 		mx := i32(ev.wheel.mouse_x * app.density)
-		if askpass_open() || quit_ask_open(app) {
+		if (askpass_open() && askpass_is_target(app)) || quit_ask_open(app) {
 			return
 		}
 		if app.quick.open && !app.setup_open {
@@ -651,7 +1026,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.need_draw = true
 	case .KEY_DOWN:
 		keys, action := key_down(&app.input, ev.key)
-		if askpass_open() {
+		if askpass_open() && askpass_is_target(app) {
 			// The dialog takes every key while ssh waits for an answer.
 			app.input.suppress_text = app.input.suppress_text || action != .None
 			askpass_key(app, ev.key, action)
@@ -663,6 +1038,12 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 			return
 		}
 		switch action {
+		case .New_Window:
+			open_new_window()
+			return
+		case .Close_Window:
+			app.quit = true
+			return
 		case .Setup:
 			settings_toggle(app)
 			return
@@ -744,7 +1125,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 			if app.grid.visual {
 				nvim_input(app, "\"+y")
 			}
-		case .Setup, .Toggle_Panel, .View, .Switch_Focus, .Quick_Open, .Font_Bigger, .Font_Smaller, .Font_Reset:
+		case .New_Window, .Close_Window, .Setup, .Toggle_Panel, .View, .Switch_Focus, .Quick_Open, .Font_Bigger, .Font_Smaller, .Font_Reset:
 		}
 	case .KEY_UP:
 		if k, ok := ui_key(ev.key.key); ok {
@@ -756,7 +1137,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 			app.input.suppress_text = false
 			return
 		}
-		if askpass_open() {
+		if askpass_open() && askpass_is_target(app) {
 			if !app.input.suppress_text {
 				askpass_type(text)
 			}
@@ -890,10 +1271,22 @@ editor_wheel :: proc(app: ^App, dx, dy: f32) {
 	}
 }
 
-// loop_timeout is how long the main loop may sleep, in ms, or -1 for
+// loop_timeout_all returns the shortest sleep timeout across all open windows.
+loop_timeout_all :: proc() -> i32 {
+	t: i32 = -1
+	for w in g.windows {
+		wt := loop_timeout(w)
+		if wt >= 0 {
+			t = t < 0 ? wt : min(t, wt)
+		}
+	}
+	return t
+}
+
+// loop_timeout is how long the main loop may sleep for app, in ms, or -1 for
 // until the next event.
 loop_timeout :: proc(app: ^App) -> i32 {
-	if (askpass_open() || quit_ask_open(app)) && app.need_draw {
+	if ((askpass_open() && askpass_is_target(app)) || quit_ask_open(app)) && app.need_draw {
 		return 0 // the dialog fits itself to its text a frame late
 	}
 	if panel_animating(app) || grid_animating(&app.grid) {
@@ -969,7 +1362,7 @@ handle_control :: proc(app: ^App, payload: []byte) {
 		delete(app.session.agent)
 		app.session = {strings.clone(c.id), strings.clone(c.name), strings.clone(c.cwd), strings.clone(c.agent)}
 		ext_reset(app)
-		preview_set_root(&app.preview, c.cwd)
+		preview_set_root(app.preview, c.cwd)
 		_ = sdl.SetWindowTitle(app.window, fmt.ctprintf("ngam: %s", c.name))
 		cols, rows := grid_size(app)
 		nvim_ui_attach(app, cols, rows)
@@ -988,6 +1381,7 @@ handle_control :: proc(app: ^App, payload: []byte) {
 		agent_sync_size(app)
 		setup_set_status(app, "")
 		window_record_save(app, force = true)
+		mark_all_windows_dirty()
 	case "editor_exit":
 		// nvim quit. Another session may follow, or bye.
 		rpc_reset(app)
@@ -1105,7 +1499,9 @@ redraw :: proc(app: ^App) {
 		setup_frame(app)
 	}
 	quit_ask_frame(app)
-	askpass_frame(app)
+	if askpass_is_target(app) {
+		askpass_frame(app)
+	}
 	mu.end(ctx)
 
 	rd := &app.rd
@@ -1166,11 +1562,14 @@ live_resize_watch :: proc "c" (userdata: rawptr, ev: ^sdl.Event) -> bool {
 	if ev.type != .WINDOW_EXPOSED && ev.type != .WINDOW_PIXEL_SIZE_CHANGED {
 		return true
 	}
-	app := (^App)(userdata)
-	if !sdl.IsMainThread() || app.drawing {
+	if !sdl.IsMainThread() {
 		return true
 	}
-	context = app.ctx
+	context = g.ctx
+	app := find_window_by_id(ev.window.windowID)
+	if app == nil || app.drawing {
+		return true
+	}
 	if ev.type == .WINDOW_PIXEL_SIZE_CHANGED {
 		on_resize(app)
 	}

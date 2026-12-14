@@ -112,6 +112,13 @@ explorer_reset :: proc(e: ^Explorer) {
 	e.restoring = false
 }
 
+explorer_destroy :: proc(e: ^Explorer) {
+	explorer_reset(e)
+	delete(e.nodes)
+	delete(e.expanded)
+	delete(e.rows)
+}
+
 @(private = "file")
 clear_nodes :: proc(e: ^Explorer) {
 	for &n in e.nodes {

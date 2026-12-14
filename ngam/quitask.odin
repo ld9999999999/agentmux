@@ -116,10 +116,11 @@ quit_ask_frame :: proc(app: ^App) {
 	row_h := ui.font.cell_h + ctx.style.padding * 2
 	btn_w := i32(120 * d)
 
+	multi := len(g.windows) > 1
 	group_begin(ui, "Quit")
 	mu.layout_row(ctx, {-1}, ui.font.cell_h)
 	inner := mu.get_layout(ctx).body.w - ctx.style.padding * 2
-	text := "Close ngam? agentmux keeps this session, with any unsaved edits, so you can open it again later."
+	text := multi ? "Close this window? agentmux keeps this session, with any unsaved edits, so you can open it again later." : "Close ngam? agentmux keeps this session, with any unsaved edits, so you can open it again later."
 	for line in wrap_lines(&ui.font, text, inner) {
 		mu.label(ctx, line)
 	}
@@ -130,7 +131,7 @@ quit_ask_frame :: proc(app: ^App) {
 	if .SUBMIT in mu.button(ctx, "Cancel (Esc)") {
 		quit_ask_answer(app, false)
 	}
-	if .SUBMIT in mu.button(ctx, "Close ngam") {
+	if .SUBMIT in mu.button(ctx, multi ? "Close window" : "Close ngam") {
 		quit_ask_answer(app, true)
 	}
 	// Fit the window to what it holds, from the next frame on.

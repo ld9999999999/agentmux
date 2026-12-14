@@ -130,10 +130,23 @@ askpass_init :: proc() {
 	thread.run_with_data(rawptr(uintptr(fd)), askpass_listen)
 }
 
-// askpass_stop removes the socket.
+// askpass_stop removes the socket and cancels any waiting ssh helpers.
 askpass_stop :: proc() {
-	if askpass.sock != "" {
-		posix.unlink(strings.clone_to_cstring(askpass.sock, context.temp_allocator))
+	a := &askpass
+	if a.current != nil {
+		mem.zero_explicit(&a.secret, len(a.secret))
+		a.len = 0
+		ask_free(a.current)
+		a.current = nil
+	}
+	sync.mutex_lock(&a.mutex)
+	for q in a.queue {
+		ask_free(q)
+	}
+	clear(&a.queue)
+	sync.mutex_unlock(&a.mutex)
+	if a.sock != "" {
+		posix.unlink(strings.clone_to_cstring(a.sock, context.temp_allocator))
 	}
 }
 
@@ -162,6 +175,12 @@ askpass_ssh_command :: proc() -> []string {
 
 askpass_open :: proc() -> bool {
 	return askpass.current != nil
+}
+
+// askpass_is_target reports whether app is the window that should display
+// and handle the active ssh prompt.
+askpass_is_target :: proc(app: ^App) -> bool {
+	return app != nil && app == active_window()
 }
 
 // askpass_handle_event handles the event that says a question is waiting.
@@ -317,6 +336,9 @@ askpass_answer :: proc(app: ^App, ok: bool) {
 // askpass_next shows the next waiting question.
 @(private = "file")
 askpass_next :: proc(app: ^App) {
+	if app == nil {
+		return
+	}
 	a := &askpass
 	for a.current == nil {
 		sync.mutex_lock(&a.mutex)

@@ -22,13 +22,14 @@ Job_Kind :: enum {
 }
 
 Job :: struct {
-	kind:    Job_Kind,
-	command: []string,
-	host:    string, // the host the command runs on, for New_Session
-	ok:      bool, // the command exited 0
-	stdout:  string,
-	stderr:  string,
-	fonts:   []Font_Family,
+	kind:      Job_Kind,
+	window_id: sdl.WindowID, // the window that started the job, or 0 for global
+	command:   []string,
+	host:      string, // the host the command runs on, for New_Session
+	ok:        bool, // the command exited 0
+	stdout:    string,
+	stderr:    string,
+	fonts:     []Font_Family,
 }
 
 job_event: u32 // the SDL event type that carries a finished ^Job in data1
@@ -39,9 +40,10 @@ jobs_init :: proc() {
 
 // job_start runs command on a new thread. Everything the job keeps is
 // heap allocated and freed in job_free.
-job_start :: proc(kind: Job_Kind, command: []string, host := "") {
+job_start :: proc(kind: Job_Kind, command: []string, host := "", window_id: sdl.WindowID = 0) {
 	j := new(Job)
 	j.kind = kind
+	j.window_id = window_id
 	j.host = strings.clone(host)
 	cmd := make([]string, len(command))
 	for s, i in command {
@@ -74,7 +76,8 @@ job_start :: proc(kind: Job_Kind, command: []string, host := "") {
 // pick_folder shows the system's folder dialog, starting at start. The
 // choice comes back as a Pick_Folder job.
 pick_folder :: proc(window: ^sdl.Window, start: string) {
-	sdl.ShowOpenFolderDialog(folder_picked, nil, window, strings.clone_to_cstring(start, context.temp_allocator), false)
+	wid := sdl.GetWindowID(window)
+	sdl.ShowOpenFolderDialog(folder_picked, rawptr(uintptr(wid)), window, strings.clone_to_cstring(start, context.temp_allocator), false)
 }
 
 // folder_picked is SDL's callback for the folder dialog, which may come on
@@ -84,6 +87,7 @@ folder_picked :: proc "c" (userdata: rawptr, list: [^]cstring, filter: c.int) {
 	context = runtime.default_context()
 	j := new(Job)
 	j.kind = .Pick_Folder
+	j.window_id = sdl.WindowID(uintptr(userdata))
 	switch {
 	case list == nil:
 		j.stderr = fmt.aprintf("Cannot show the folder dialog: %s", sdl.GetError())
@@ -113,18 +117,18 @@ job_free :: proc(j: ^Job) {
 
 // open_url opens url in the default browser, or with the command in
 // $NGAM_OPEN (the URL is added at the end).
-open_url :: proc(url: string) {
+open_url :: proc(url: string, window_id: sdl.WindowID = 0) {
 	if opener := os.get_env("NGAM_OPEN", context.temp_allocator); opener != "" {
 		cmd := make([dynamic]string, context.temp_allocator)
 		append(&cmd, ..strings.fields(opener, context.temp_allocator))
 		append(&cmd, url)
-		job_start(.Open_Url, cmd[:])
+		job_start(.Open_Url, cmd[:], window_id = window_id)
 		return
 	}
 	when ODIN_OS == .Darwin {
-		job_start(.Open_Url, {"open", url})
+		job_start(.Open_Url, {"open", url}, window_id = window_id)
 	} else {
-		job_start(.Open_Url, {"xdg-open", url})
+		job_start(.Open_Url, {"xdg-open", url}, window_id = window_id)
 	}
 }
 

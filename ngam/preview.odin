@@ -69,6 +69,8 @@ Preview_Server :: struct {
 	wake_event: u32,
 
 	mu:         sync.Mutex,
+	conns:      int, // active serve_conn threads; guarded by mu
+	destroyed:  bool, // window closed; free srv when conns reaches 0; guarded by mu
 	root:       string, // the session's folder, "" with no session; guarded by mu
 	queue:      [dynamic]^Fetch, // fetches for the main thread; guarded by mu
 	touch:      [dynamic]string, // files to (re)watch in nvim; guarded by mu
@@ -156,7 +158,10 @@ preview_session_started :: proc(app: ^App) {
 // preview_file_changed is called when nvim says a watched file changed. It
 // tells the open pages that use the file.
 preview_file_changed :: proc(app: ^App, path: string) {
-	srv := &app.preview
+	srv := app.preview
+	if srv == nil {
+		return
+	}
 	sync.mutex_lock(&srv.mu)
 	defer sync.mutex_unlock(&srv.mu)
 	for s in srv.streams {
@@ -171,10 +176,23 @@ preview_file_changed :: proc(app: ^App, path: string) {
 // preview_apply starts, stops or restarts the server to match the
 // settings.
 preview_apply :: proc(app: ^App) {
-	srv := &app.preview
+	srv := app.preview
+	if srv == nil {
+		return
+	}
 	srv.wake_event = app.wake_event
 	want := app.settings.preview
-	if srv.running && (want != srv.scheme || app.settings.preview_port != srv.asked_port) {
+	want_port := app.settings.preview_port
+	if want_port != 0 {
+		// If another open window already bound this fixed port, pick a free port here.
+		for w in g.windows {
+			if w != app && w.preview != nil && w.preview.running && w.preview.port == want_port {
+				want_port = 0
+				break
+			}
+		}
+	}
+	if srv.running && (want != srv.scheme || want_port != srv.asked_port) {
 		preview_stop(srv)
 	}
 	if want == "off" {
@@ -183,7 +201,7 @@ preview_apply :: proc(app: ^App) {
 		return
 	}
 	if !srv.running {
-		preview_start(srv, want, app.settings.preview_port)
+		preview_start(srv, want, want_port)
 	}
 	app.need_draw = true
 }
@@ -224,10 +242,11 @@ preview_start :: proc(srv: ^Preview_Server, scheme: string, port: int) {
 	srv.running = true
 }
 
-// preview_stop stops taking connections. Requests already being answered
-// finish on their own threads.
+// preview_stop stops taking connections, wakes open event streams, and
+// unblocks any queued fetches. Requests already being answered finish on
+// their own threads.
 preview_stop :: proc(srv: ^Preview_Server) {
-	if !srv.running {
+	if srv == nil || !srv.running {
 		return
 	}
 	sync.atomic_store(&srv.stop, true)
@@ -236,9 +255,73 @@ preview_stop :: proc(srv: ^Preview_Server) {
 	net.close(srv.listener)
 	// Keep the SSL_CTX, since a connection may still be using it.
 	srv.running = false
+	sync.mutex_lock(&srv.mu)
+	for s in srv.streams {
+		sync.sema_post(&s.wake)
+	}
+	for f in srv.queue {
+		f.kind = "nosession"
+		sync.sema_post(&f.done)
+	}
+	clear(&srv.queue)
+	sync.mutex_unlock(&srv.mu)
+}
+
+// preview_destroy stops srv and frees it once all in-flight connection
+// threads have exited.
+preview_destroy :: proc(srv: ^Preview_Server) {
+	if srv == nil {
+		return
+	}
+	preview_stop(srv)
+	sync.mutex_lock(&srv.mu)
+	srv.destroyed = true
+	done := srv.conns == 0
+	sync.mutex_unlock(&srv.mu)
+	if done {
+		preview_free(srv)
+	}
+}
+
+@(private = "file")
+preview_conn_done :: proc(srv: ^Preview_Server) {
+	sync.mutex_lock(&srv.mu)
+	srv.conns -= 1
+	done := srv.destroyed && srv.conns == 0
+	sync.mutex_unlock(&srv.mu)
+	if done {
+		preview_free(srv)
+	}
+}
+
+@(private = "file")
+preview_free :: proc(srv: ^Preview_Server) {
+	delete(srv.token)
+	delete(srv.cert_path)
+	delete(srv.error)
+	delete(srv.root)
+	delete(srv.queue)
+	for t in srv.touch {
+		delete(t)
+	}
+	delete(srv.touch)
+	for k, p in srv.pages {
+		delete(k)
+		for f in p.files {
+			delete(f)
+		}
+		delete(p.files)
+		free(p)
+	}
+	delete(srv.pages)
+	delete(srv.streams)
+	free(srv)
 }
 
 preview_set_root :: proc(srv: ^Preview_Server, root: string) {
+	if srv == nil {
+		return
+	}
 	sync.mutex_lock(&srv.mu)
 	defer sync.mutex_unlock(&srv.mu)
 	delete(srv.root)
@@ -251,7 +334,10 @@ preview_set_root :: proc(srv: ^Preview_Server, root: string) {
 
 // preview_status describes the server for the setup screen.
 preview_status :: proc(app: ^App) -> string {
-	srv := &app.preview
+	srv := app.preview
+	if srv == nil {
+		return ""
+	}
 	switch {
 	case srv.error != "":
 		return srv.error
@@ -266,7 +352,10 @@ preview_status :: proc(app: ^App) -> string {
 // preview_open shows path (absolute, on nvim's machine) in the browser.
 // When dir is true, path is a folder and the browser shows its index.html.
 preview_open :: proc(app: ^App, path: string, dir := false) {
-	srv := &app.preview
+	srv := app.preview
+	if srv == nil {
+		return
+	}
 	if app.settings.preview == "off" {
 		show_toast(app, "The preview server is off. Turn it on in setup (Cmd-,).")
 		return
@@ -304,7 +393,7 @@ preview_open :: proc(app: ^App, path: string, dir := false) {
 		rel = strings.concatenate({"~view/", rel}, context.temp_allocator)
 	}
 	url := fmt.tprintf("%s://127.0.0.1:%d/%s/%s", srv.scheme, srv.port, srv.token, url_path(rel))
-	open_url(url)
+	open_url(url, app.window_id)
 	show_toast(app, fmt.tprintf("Opening %s", url))
 }
 
@@ -333,7 +422,10 @@ url_path :: proc(rel: string) -> string {
 // preview_pump sends the queued fetches, and files to watch, to nvim. It
 // runs on the main thread.
 preview_pump :: proc(app: ^App) {
-	srv := &app.preview
+	srv := app.preview
+	if srv == nil {
+		return
+	}
 	sync.mutex_lock(&srv.mu)
 	if len(srv.queue) == 0 && len(srv.touch) == 0 {
 		sync.mutex_unlock(&srv.mu)
@@ -433,6 +525,9 @@ accept_loop :: proc(data: rawptr) {
 			continue
 		}
 		no_inherit(client)
+		sync.mutex_lock(&srv.mu)
+		srv.conns += 1
+		sync.mutex_unlock(&srv.mu)
 		c := new(Conn)
 		c^ = {srv = srv, sock = client, ssl = srv.tls, port = srv.port}
 		thread.run_with_data(c, serve_conn)
@@ -442,6 +537,8 @@ accept_loop :: proc(data: rawptr) {
 @(private = "file")
 serve_conn :: proc(data: rawptr) {
 	c := (^Conn)(data)
+	srv := c.srv
+	defer preview_conn_done(srv)
 	defer free(c)
 	defer net.close(c.sock)
 	defer free_all(context.temp_allocator)
@@ -1019,6 +1116,9 @@ serve_events :: proc(c: ^Conn, page_path: string) {
 	last_touch := time.tick_now()
 	for {
 		_ = sync.sema_wait_with_timeout(&s.wake, STREAM_PING)
+		if sync.atomic_load(&srv.stop) {
+			return
+		}
 		sync.mutex_lock(&srv.mu)
 		changed := s.changed
 		s.changed = {}

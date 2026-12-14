@@ -122,7 +122,7 @@ set_blame :: proc(app: ^App, on: bool) {
 
 @(private = "file")
 toggle :: proc(app: ^App, b: Editbar_Button) {
-	st := &app.settings
+	st := app.settings
 	#partial switch b {
 	case .Changes:
 		st.change_bars = !st.change_bars

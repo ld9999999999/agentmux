@@ -39,8 +39,6 @@ Setup :: struct {
 	agentmux:    Text_Field, // the setting of the same name
 	remote:      Text_Field, // remote_agentmux
 	port:        Text_Field,
-	fonts:       []Font_Family,
-	scanning:    bool,
 	ssh_hosts:   []string, // Host entries in ~/.ssh/config
 	tab:         Setup_Tab,
 	status:      string, // the last message, at the bottom
@@ -59,7 +57,7 @@ PREVIEW_TEXT :: [?]string {
 
 setup_init :: proc(app: ^App) {
 	s := &app.setup
-	st := &app.settings
+	st := app.settings
 	field_set(&s.host, st.host)
 	field_set(&s.agent, st.new_agent)
 	field_set(&s.agentmux, st.agentmux)
@@ -67,6 +65,19 @@ setup_init :: proc(app: ^App) {
 	field_set(&s.port, fmt.tprint(st.preview_port))
 	setup_fill_cwd(s, st.host)
 	s.ssh_hosts = read_ssh_hosts()
+}
+
+setup_destroy :: proc(s: ^Setup) {
+	free_sessions(s)
+	delete(s.listed_host)
+	delete(s.list_error)
+	delete(s.cwd_auto)
+	delete(s.status)
+	for h in s.ssh_hosts {
+		delete(h)
+	}
+	delete(s.ssh_hosts)
+	s^ = {}
 }
 
 // setup_fill_cwd puts host's start folder in the New session folder field:
@@ -98,6 +109,11 @@ local_start_dir :: proc() -> string {
 setup_show :: proc(app: ^App, tab := Setup_Tab.Sessions) {
 	app.setup_open = true
 	app.setup.tab = tab
+	// Keep the settings text fields current if another window changed them.
+	st := app.settings
+	field_set(&app.setup.agentmux, st.agentmux)
+	field_set(&app.setup.remote, st.remote_agentmux)
+	field_set(&app.setup.port, fmt.tprint(st.preview_port))
 	// Start at the top, where the status message is.
 	// (.CLOSED fetches the window only if it exists already: microui makes
 	// a window in its first frame.)
@@ -106,8 +122,8 @@ setup_show :: proc(app: ^App, tab := Setup_Tab.Sessions) {
 	}
 	app.need_draw = true
 	list_sessions(app)
-	if app.setup.fonts == nil && !app.setup.scanning {
-		app.setup.scanning = true
+	if g.fonts == nil && !g.fonts_scanning {
+		g.fonts_scanning = true
 		job_start(.Font_Scan, {})
 	}
 }
@@ -138,14 +154,14 @@ list_sessions :: proc(app: ^App) {
 	host := strings.trim_space(field_text(&s.host))
 	if host != app.settings.host {
 		app.settings.host = strings.clone(host)
-		remember_host(&app.settings, host)
-		settings_save(&app.settings)
+		remember_host(app.settings, host)
+		settings_save(app.settings)
 	}
 	setup_fill_cwd(s, host)
 	cmd := agentmux_command(app, host)
 	append(&cmd, "ls", "-json")
 	s.listing = true
-	job_start(.List_Sessions, cmd[:], host)
+	job_start(.List_Sessions, cmd[:], host, app.window_id)
 }
 
 // job_done handles a finished job on the main thread.
@@ -175,8 +191,7 @@ job_done :: proc(app: ^App, j: ^Job) {
 		}
 		open_session(app, j.host, id)
 	case .Font_Scan:
-		s.scanning = false
-		s.fonts = j.fonts
+		// Handled globally in dispatch_event.
 	case .Pick_Folder:
 		switch {
 		case !j.ok:
@@ -266,20 +281,20 @@ create_session :: proc(app: ^App) {
 	if agent != "" {
 		append(&cmd, "-agent", q(host, agent))
 		app.settings.new_agent = strings.clone(agent)
-		settings_save(&app.settings)
+		settings_save(app.settings)
 	}
 	if name != "" {
 		append(&cmd, "-name", q(host, name))
 	}
 	s.creating = true
 	setup_set_status(app, "Creating the session…")
-	job_start(.New_Session, cmd[:], host)
+	job_start(.New_Session, cmd[:], host, app.window_id)
 }
 
 // pick_font makes fam the editor font.
 @(private = "file")
 pick_font :: proc(app: ^App, fam: ^Font_Family) {
-	st := &app.settings
+	st := app.settings
 	if fam == nil {
 		st.font_family = ""
 		st.font_faces = {}
@@ -289,7 +304,6 @@ pick_font :: proc(app: ^App, fam: ^Font_Family) {
 			st.font_faces[int(style)] = {strings.clone(ref.path), ref.index}
 		}
 	}
-	app.font_spec = settings_font_spec(st)
 	font_changed(app)
 }
 
@@ -308,9 +322,8 @@ font_size_step :: proc(app: ^App, by: f32) {
 @(private = "file")
 font_changed :: proc(app: ^App) {
 	app.settings.font_size = app.font_size
-	settings_save(&app.settings)
-	_ = load_editor_font(app)
-	resize_editor(app)
+	settings_save(app.settings)
+	font_changed_all()
 }
 
 // setup_frame builds the setup screen for this frame.
@@ -318,7 +331,7 @@ setup_frame :: proc(app: ^App) {
 	ctx := &app.ui.ctx
 	ui := &app.ui
 	s := &app.setup
-	st := &app.settings
+	st := app.settings
 	d := app.density
 	w, h := window_pixels(app)
 
@@ -397,19 +410,27 @@ setup_frame :: proc(app: ^App) {
 		}
 		for &x in s.sessions {
 			detail := fmt.tprintf("%s · %s · %s", x.agent, x.agent_state, x.cwd)
+			current := app.link != nil && x.id == app.session.id && s.listed_host == app.host
+			other := find_window_for_session(s.listed_host, x.id, skip = app)
 			tag := ""
-			if x.editor != "" {
+			if other != nil {
+				tag = "open in another window"
+			} else if x.editor != "" {
 				tag = fmt.tprintf("open in %s", editor_places(x.editor))
 			} else if x.stashed > 0 {
 				tag = fmt.tprintf("%d unsaved", x.stashed)
 			}
-			current := app.link != nil && x.id == app.session.id && s.listed_host == app.host
 			if list_row(ui, x.id, 0, x.name, detail = detail, tag = tag, tag_color = ui.colors.dim, selected = current) {
 				switch {
 				case current:
 					app.setup_open = false
+				case other != nil:
+					focus_window(other)
 				case gui_has_it(x.editor):
 					setup_set_status(app, fmt.tprintf("%s is open in another GUI. Close it there first.", x.name))
+				case new_window_click(app.click_mods) && app.link != nil:
+					open_session_in_new_window(s.listed_host, x.id)
+					app.setup_open = false
 				case:
 					open_session(app, s.listed_host, x.id)
 				}
@@ -459,7 +480,7 @@ setup_frame :: proc(app: ^App) {
 		if pick := choice(ui, "theme", {"System", "Light", "Dark"}, current); pick != current {
 			st.theme = themes[pick]
 			settings_save(st)
-			apply_theme(app)
+			apply_theme_all()
 		}
 
 		group_end(ui)
@@ -482,14 +503,14 @@ setup_frame :: proc(app: ^App) {
 		list_h := i32(200 * d)
 		mu.layout_row(ctx, {mu.get_layout(ctx).body.w / 2 - ctx.style.padding * 2, -1}, list_h)
 		mu.begin_panel(ctx, "!fonts")
-		if s.scanning {
+		if g.fonts_scanning {
 			mu.layout_row(ctx, {-1}, 0)
 			mu.text(ctx, "Reading the font folders…")
 		}
 		if list_row(ui, "!default", 0, "Default (Menlo)", selected = st.font_family == "") {
 			pick_font(app, nil)
 		}
-		for &fam in s.fonts {
+		for &fam in g.fonts {
 			if list_row(ui, fam.name, 0, fam.name, selected = fam.name == st.font_family) {
 				pick_font(app, &fam)
 			}
@@ -526,7 +547,7 @@ setup_frame :: proc(app: ^App) {
 		if pick := choice(ui, "native", {"ngam", "nvim"}, native); pick != native {
 			st.native_ui = pick == 0
 			settings_save(st)
-			ext_reattach(app)
+			ext_reattach_all()
 		}
 		mu.layout_row(ctx, {label_w, btn_w, btn_w}, row_h)
 		mu.label(ctx, "Scrolling")
@@ -534,7 +555,7 @@ setup_frame :: proc(app: ^App) {
 		if pick := choice(ui, "smooth", {"Smooth", "Instant"}, smooth); pick != smooth {
 			st.smooth_scroll = pick == 0
 			settings_save(st)
-			app.grid.smooth = st.native_ui && st.smooth_scroll
+			smooth_scroll_all()
 		}
 		mu.layout_row(ctx, {label_w, -1}, 0)
 		mu.label(ctx, "")
@@ -571,7 +592,7 @@ setup_frame :: proc(app: ^App) {
 		if pick := choice(ui, "preview", {"Off", "HTTP", "HTTPS"}, mode); pick != mode {
 			st.preview = modes[pick]
 			settings_save(st)
-			preview_apply(app)
+			preview_apply_all()
 		}
 		mu.layout_row(ctx, {label_w, btn_w, -1}, row_h)
 		mu.label(ctx, "Port")
@@ -582,7 +603,7 @@ setup_frame :: proc(app: ^App) {
 			} else {
 				st.preview_port = port
 				settings_save(st)
-				preview_apply(app)
+				preview_apply_all()
 			}
 		}
 		mu.label(ctx, "0 picks a free port. Press Return to apply.")

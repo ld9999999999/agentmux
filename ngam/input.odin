@@ -13,6 +13,8 @@ Key_Action :: enum {
 	None,
 	Paste, // Cmd-V (Ctrl-Shift-V off macOS): paste the host clipboard
 	Copy, // Cmd-C (Ctrl-Shift-C off macOS): copy the visual selection
+	New_Window, // Cmd-N (Ctrl-Shift-N off macOS): open a new window
+	Close_Window, // Ctrl-Shift-W off macOS (Cmd-W uses the macOS menu): close this window
 	Setup, // Cmd-, (Ctrl-, off macOS): the setup screen
 	Toggle_Panel, // Cmd-B (Ctrl-Shift-B off macOS): show or hide the side panel
 	View, // Cmd-Shift-<key> (Ctrl-Shift-<key>): show a panel view; see view_key
@@ -131,6 +133,12 @@ key_down :: proc(in_: ^Input, ev: sdl.KeyboardEvent) -> (keys: string, action: K
 		view_mods := ctrl && shift && !cmd && !alt
 	}
 	switch {
+	case (ODIN_OS == .Darwin ? plain_cmd : view_mods) && r == 'n':
+		in_.suppress_text = true
+		return "", .New_Window
+	case ODIN_OS != .Darwin && view_mods && r == 'w':
+		in_.suppress_text = true
+		return "", .Close_Window
 	case plain_cmd && r == ',':
 		in_.suppress_text = true
 		return "", .Setup

@@ -112,6 +112,8 @@ brackets.
 
 | Shortcut | What it does |
 |---|---|
+| Cmd-N [Ctrl-Shift-N] | Open a new window (at the Sessions setup screen) |
+| Cmd-W [Ctrl-Shift-W] | Close the current window |
 | Cmd-P [Ctrl-Shift-P] | Quick open |
 | Cmd-B [Ctrl-Shift-B] | Show or hide the side panel |
 | Cmd-Shift-E | Explorer |
@@ -122,7 +124,7 @@ brackets.
 | Cmd-= / Cmd-- / Cmd-0 | Font bigger / smaller / 13 pt |
 | Cmd-C / Cmd-V [Ctrl-Shift-C / V] | Copy / paste |
 | Click / double-click a file | Peek at it read-only (the next click replaces it) / keep it open |
-| Cmd-click | Preview a file in the browser |
+| Cmd-click | Preview a file in the browser (Explorer / Git) or open a session in a new window (Sessions; Shift-click also works) |
 
 In the agent pane, hold Shift to select text or scroll when the agent uses
 the mouse. Other Cmd keys go to nvim as `<D-x>`, so you can map them in

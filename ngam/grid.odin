@@ -600,3 +600,10 @@ grid_clear_all :: proc(g: ^Grid) {
 	g.cursor_grid = 1
 	g.dirty = true
 }
+
+grid_destroy :: proc(g: ^Grid) {
+	grid_clear_all(g)
+	delete(g.wins)
+	delete(g.hls)
+	delete(g.modes)
+}

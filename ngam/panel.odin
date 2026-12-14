@@ -108,6 +108,21 @@ panel_init :: proc(app: ^App) {
 	p.cursor_arrow = sdl.CreateSystemCursor(.DEFAULT)
 }
 
+panel_destroy :: proc(app: ^App) {
+	p := &app.panel
+	if p.over_edge || app.agent.over_divider {
+		_ = sdl.SetCursor(sdl.GetDefaultCursor())
+	}
+	if p.cursor_ew != nil {
+		sdl.DestroyCursor(p.cursor_ew)
+	}
+	if p.cursor_arrow != nil {
+		sdl.DestroyCursor(p.cursor_arrow)
+	}
+	p.cursor_ew = nil
+	p.cursor_arrow = nil
+}
+
 // bar_width is the activity bar's width in pixels. The bar shows only
 // while there is a session.
 bar_width :: proc(app: ^App) -> i32 {
@@ -163,7 +178,7 @@ panel_set :: proc(app: ^App, open: bool, view: int) {
 	}
 	app.settings.panel_open = open
 	app.settings.panel_view = VIEWS[view].name
-	settings_save(&app.settings)
+	settings_save(app.settings)
 	app.need_draw = true
 }
 
@@ -312,7 +327,7 @@ panel_mouse_up :: proc(app: ^App) -> bool {
 	}
 	app.panel.dragging = false
 	app.settings.panel_width = int(app.panel.width)
-	settings_save(&app.settings)
+	settings_save(app.settings)
 	resize_editor(app)
 	return true
 }

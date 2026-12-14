@@ -85,6 +85,15 @@ git_reset :: proc(g: ^Git_View) {
 	g.gen += 1
 }
 
+git_destroy :: proc(g: ^Git_View) {
+	git_reset(g)
+	delete(g.entries)
+	delete(g.rows)
+	delete(g.marks)
+	delete(g.selected)
+	delete(g.last)
+}
+
 @(private = "file")
 clear_entries :: proc(g: ^Git_View) {
 	for en in g.entries {

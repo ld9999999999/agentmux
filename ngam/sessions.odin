@@ -116,12 +116,15 @@ sessions_draw :: proc(app: ^App) -> int {
 	clicked := -1
 	for x, i in v.list {
 		current := x.id == app.session.id
+		other := find_window_for_session(app.host, x.id, skip = app)
 		label := x.name != "" ? x.name : x.id
 		detail := fmt.tprintf("%s · %s", x.agent, filepath.base(x.cwd))
 		tag, color := "", ui.colors.dim
 		switch {
 		case current:
 			tag, color = "here", ui.colors.accent
+		case other != nil:
+			tag, color = "in another window", ui.colors.accent
 		case gui_has_it(x.editor):
 			// Another GUI has it open, so serve would refuse it.
 			tag, color = "in a GUI", ui.colors.conflict
@@ -145,6 +148,16 @@ sessions_draw :: proc(app: ^App) -> int {
 	return clicked
 }
 
+// new_window_click says whether mods asks to open a session in a new window:
+// Cmd-click or Shift-click on macOS, Ctrl-click or Shift-click elsewhere.
+new_window_click :: proc(mods: sdl.Keymod) -> bool {
+	when ODIN_OS == .Darwin {
+		return mods & (sdl.KMOD_GUI | sdl.KMOD_SHIFT) != {}
+	} else {
+		return mods & (sdl.KMOD_CTRL | sdl.KMOD_SHIFT) != {}
+	}
+}
+
 sessions_click :: proc(app: ^App, row: int, mods: sdl.Keymod) {
 	v := &app.sessions
 	if row >= len(v.list) {
@@ -152,11 +165,17 @@ sessions_click :: proc(app: ^App, row: int, mods: sdl.Keymod) {
 	}
 	x := v.list[row]
 	label := x.name != "" ? x.name : x.id
+	other := find_window_for_session(app.host, x.id, skip = app)
 	switch {
 	case x.id == app.session.id:
 	// Already here.
+	case other != nil:
+		focus_window(other)
 	case gui_has_it(x.editor):
 		show_toast(app, fmt.tprintf("%s is open in another GUI; close it there first.", label))
+	case new_window_click(mods):
+		show_toast(app, fmt.tprintf("Opening %s in a new window…", label))
+		open_session_in_new_window(app.host, x.id)
 	case:
 		show_toast(app, fmt.tprintf("Switching to %s…", label))
 		session_command(app, "switch", x.id)

@@ -42,8 +42,16 @@ var builtinAgents = map[string]AgentConfig{
 	// codex and gemini (agy) pick their own session ids, so resume picks
 	// the most recent conversation in this directory.
 	"codex":  {Start: []string{"codex"}, Resume: []string{"codex", "resume", "--last"}},
-	"gemini": {Start: []string{"agy"}, Resume: []string{"agy", "--continue"}, IDE: "agy"},
-	"agy":    {Start: []string{"agy"}, Resume: []string{"agy", "--continue"}, IDE: "agy"},
+	"gemini": {
+		Start:  []string{"agy", "--settings", `{"altScreenMode":"always"}`},
+		Resume: []string{"agy", "--continue", "--settings", `{"altScreenMode":"always"}`},
+		IDE:    "agy",
+	},
+	"agy": {
+		Start:  []string{"agy", "--settings", `{"altScreenMode":"always"}`},
+		Resume: []string{"agy", "--continue", "--settings", `{"altScreenMode":"always"}`},
+		IDE:    "agy",
+	},
 	// pi --session-id opens that conversation and creates it if needed, so
 	// one command both starts and resumes (pi 1.4 and later).
 	// With the pi-ide extension installed, pi also sees the editor.

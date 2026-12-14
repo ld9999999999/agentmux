@@ -9,7 +9,6 @@ package ngam
 
 import "core:c"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import mu "vendor:microui"
 import sdl "vendor:sdl3"
@@ -85,7 +84,7 @@ Cell_Draw :: struct {
 	wide:      bool, // the first half of a double-width character
 }
 
-agent_init :: proc(app: ^App) {
+agent_init :: proc(app: ^App) -> bool {
 	a := &app.agent
 	a.open = app.settings.agent_open
 	a.width = f32(app.settings.agent_width)
@@ -100,12 +99,29 @@ agent_init :: proc(app: ^App) {
 	ok = ok && ghostty.mouse_event_new(nil, &a.mev) == .Success
 	if !ok {
 		fmt.eprintln("ngam: cannot start libghostty-vt's terminal")
-		os.exit(1)
+		agent_destroy(app)
+		return false
 	}
 	ghostty.terminal_set(a.term, .Userdata, app)
 	ghostty.terminal_set(a.term, .Write_Pty, rawptr(on_write_pty))
 	ghostty.terminal_set(a.term, .Clipboard_Write, rawptr(on_clipboard_write))
 	a.colors = {-1, -1}
+	return true
+}
+
+agent_destroy :: proc(app: ^App) {
+	a := &app.agent
+	if a.mev != nil {ghostty.mouse_event_free(a.mev)}
+	if a.menc != nil {ghostty.mouse_encoder_free(a.menc)}
+	if a.key != nil {ghostty.key_event_free(a.key)}
+	if a.enc != nil {ghostty.key_encoder_free(a.enc)}
+	if a.cells != nil {ghostty.render_state_row_cells_free(a.cells)}
+	if a.rows_it != nil {ghostty.render_state_row_iterator_free(a.rows_it)}
+	if a.rs != nil {ghostty.render_state_free(a.rs)}
+	if a.term != nil {ghostty.terminal_free(a.term)}
+	delete(a.exit)
+	delete(a.reason)
+	a^ = {}
 }
 
 // on_write_pty sends the terminal's replies (to cursor position and
@@ -295,7 +311,7 @@ agent_set_open :: proc(app: ^App, open: bool) {
 		app.focus = .Editor
 	}
 	app.settings.agent_open = open
-	settings_save(&app.settings)
+	settings_save(app.settings)
 	resize_editor(app)
 }
 
@@ -722,7 +738,7 @@ agent_mouse_up :: proc(app: ^App, button: u8) -> bool {
 		// Keep the width the pane really got.
 		a.width = f32(agent_want_px(app)) / app.density
 		app.settings.agent_width = int(a.width)
-		settings_save(&app.settings)
+		settings_save(app.settings)
 		resize_editor(app)
 		return true
 	}

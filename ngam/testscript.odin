@@ -15,7 +15,10 @@ package ngam
 //   wheel <x> <y> <dy> [dx=N] [mods...]  a wheel turn at x, y; dy > 0 is
 //                                  up, dx > 0 is right
 //   rclick <x> <y>          a right click at x, y in points
-//   quit                    the same as closing the window
+//   new_window              open a new window at the setup screen
+//   close_window            close the active window
+//   focus_window <index>    focus window at 0-based index
+//   quit                    quit ngam (close all windows)
 
 import "core:os"
 import "core:strconv"
@@ -66,6 +69,27 @@ test_script_event :: proc(app: ^App, ev: ^sdl.Event) -> bool {
 	line := string(cstring(ev.user.data1))
 	defer delete(cstring(ev.user.data1))
 	words := strings.fields(line, context.temp_allocator)
+	if len(words) == 0 {
+		return true
+	}
+	if words[0] == "new_window" {
+		open_new_window()
+		return true
+	}
+	if words[0] == "focus_window" && len(words) > 1 {
+		idx, ok := strconv.parse_int(words[1])
+		if ok && idx >= 0 && idx < len(g.windows) {
+			focus_window(g.windows[idx])
+		}
+		return true
+	}
+	if words[0] == "quit" {
+		g.quit_all = true
+		return true
+	}
+	if app == nil {
+		return true
+	}
 	switch words[0] {
 	case "key":
 		k := sdl.GetKeyFromName(strings.clone_to_cstring(words[1], context.temp_allocator))
@@ -203,7 +227,7 @@ test_script_event :: proc(app: ^App, ev: ^sdl.Event) -> bool {
 		_ = sdl.SetWindowSize(app.window, i32(w), i32(h))
 	case "reconnect":
 		reconnect(app)
-	case "quit":
+	case "close_window":
 		app.quit = true
 	}
 	return true

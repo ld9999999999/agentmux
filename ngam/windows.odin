@@ -1,21 +1,18 @@
 package ngam
 
-// Restoring windows. Each ngam window is its own process showing one
-// session. While it shows one, it keeps a record of the session, its host
-// and the window's place and size in <config>/windows/<pid>.json, written
-// again whenever the window moves or is resized, and once more when it
-// closes.
+// Restoring windows. Each window showing a session keeps a record of the
+// session, its host and the window's place and size in
+// <config>/windows/<pid>-<n>.json, written again whenever the window moves
+// or is resized, and once more when ngam quits.
 //
 // With the restore_sessions setting on, ngam started with no session
 // reopens the windows that were open when ngam last quit: the records of
 // processes that have exited whose last write is within RESTORE_SPAN of
-// the newest one. Quitting several windows at once (or logging out) puts
-// all of them back; a window closed long before the last one stays closed.
-// This process opens the first; each other gets an ngam process of its
-// own, started with -window for its place and size.
+// the newest one. All restored windows open inside this ngam process.
 //
-// Ending a session with :qa, or leaving it for the setup screen, drops
-// its window's record, so a restore skips that window.
+// Closing a single window while others stay open, ending a session with
+// :qa, or leaving it for the setup screen drops its window's record, so a
+// restore skips that window.
 
 import "core:encoding/json"
 import "core:fmt"
@@ -46,8 +43,8 @@ windows_dir :: proc() -> string {
 }
 
 @(private = "file")
-record_path :: proc(pid: int) -> string {
-	p, _ := filepath.join({windows_dir(), fmt.tprintf("%d.json", pid)}, context.temp_allocator)
+record_path :: proc(pid, win_num: int) -> string {
+	p, _ := filepath.join({windows_dir(), fmt.tprintf("%d-%d.json", pid, win_num)}, context.temp_allocator)
 	return p
 }
 
@@ -81,7 +78,7 @@ window_record_save :: proc(app: ^App, force := false) {
 	if err != nil {
 		return
 	}
-	_ = write_atomic(record_path(os.get_pid()), data)
+	_ = write_atomic(record_path(os.get_pid(), app.win_num), data)
 	delete(app.window_record.host)
 	delete(app.window_record.session)
 	app.window_record = r
@@ -89,23 +86,23 @@ window_record_save :: proc(app: ^App, force := false) {
 	app.window_record.session = strings.clone(r.session)
 }
 
-// window_record_drop removes this window's record: its session ended.
+// window_record_drop removes this window's record: its session ended or
+// the window was closed while other windows stayed open.
 window_record_drop :: proc(app: ^App) {
-	_ = os.remove(record_path(os.get_pid()))
+	_ = os.remove(record_path(os.get_pid(), app.win_num))
 	delete(app.window_record.host)
 	delete(app.window_record.session)
 	app.window_record = {}
 }
 
 // windows_restore takes the records of the windows open when ngam last
-// quit and removes every record of a process that has exited. It starts an
-// ngam for each window but the first, and returns the first for this
-// process to open.
-windows_restore :: proc(app: ^App) -> (first: Window_Record, ok: bool) {
+// quit and removes every record of a process that has exited. It returns
+// the deduplicated list of window records to reopen in this process.
+windows_restore :: proc() -> []Window_Record {
 	dir := windows_dir()
 	infos, err := os.read_all_directory_by_path(dir, context.temp_allocator)
 	if err != nil {
-		return
+		return nil
 	}
 	found := make([dynamic]Window_Record, context.temp_allocator)
 	newest: i64 = 0
@@ -114,7 +111,13 @@ windows_restore :: proc(app: ^App) -> (first: Window_Record, ok: bool) {
 		if !strings.has_suffix(name, ".json") {
 			continue
 		}
-		pid, is_num := strconv.parse_int(strings.trim_suffix(name, ".json"))
+		stem := strings.trim_suffix(name, ".json")
+		// Support both "<pid>-<win_num>.json" and legacy "<pid>.json".
+		pid_str := stem
+		if dash := strings.index_byte(stem, '-'); dash >= 0 {
+			pid_str = stem[:dash]
+		}
+		pid, is_num := strconv.parse_int(pid_str)
 		if !is_num || pid == os.get_pid() {
 			continue
 		}
@@ -134,32 +137,24 @@ windows_restore :: proc(app: ^App) -> (first: Window_Record, ok: bool) {
 		append(&found, r)
 		newest = max(newest, r.saved)
 	}
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	res := make([dynamic]Window_Record, context.temp_allocator)
 	for r in found {
 		if r.saved < newest - RESTORE_SPAN {
 			continue // closed well before the rest
 		}
-		if !ok {
-			first, ok = r, true
-			continue
+		// Keep each (host, session) unique.
+		dup := false
+		for prev in res {
+			if prev.host == r.host && prev.session == r.session {
+				dup = true
+				break
+			}
 		}
-		// Through sh, which starts it in the background and exits: the new
-		// ngam is detached from this one, and this one can move on at once.
-		cmd := []string {
-			"/bin/sh", "-c", `"$0" "$@" &`,
-			exe,
-			"-host", r.host == "" ? "local" : r.host,
-			"-window", window_spec(r),
-			r.session,
+		if !dup {
+			append(&res, r)
 		}
-		p, perr := os.process_start({command = cmd, stdout = os.stdout, stderr = os.stderr})
-		if perr != nil {
-			fmt.eprintfln("ngam: cannot reopen %s: %v", r.session, perr)
-			continue
-		}
-		_, _ = os.process_wait(p)
 	}
-	return
+	return res[:]
 }
 
 // window_spec is -window's argument: "x,y,w,h", with ",max" when the

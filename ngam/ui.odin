@@ -118,6 +118,12 @@ ui_load_fonts :: proc(ui: ^Ui, r: ^sdl.Renderer, density: f32) {
 	st.thumb_size = i32(8 * d)
 }
 
+ui_destroy :: proc(ui: ^Ui) {
+	font_destroy(&ui.font)
+	font_destroy(&ui.icons)
+	font_destroy(&ui.small)
+}
+
 // ui_set_theme picks the light or dark palette.
 ui_set_theme :: proc(ui: ^Ui, dark: bool) {
 	ui.dark = dark
