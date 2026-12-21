@@ -15,6 +15,7 @@ package ngam
 //   wheel <x> <y> <dy> [dx=N] [mods...]  a wheel turn at x, y; dy > 0 is
 //                                  up, dx > 0 is right
 //   rclick <x> <y>          a right click at x, y in points
+//   drop <x> <y> <path>     drop a file at x, y in points
 //   new_window              open a new window at the setup screen
 //   close_window            close the active window
 //   focus_window <index>    focus window at 0-based index
@@ -225,6 +226,34 @@ test_script_event :: proc(app: ^App, ev: ^sdl.Event) -> bool {
 		w, _ := strconv.parse_int(words[1])
 		h, _ := strconv.parse_int(words[2])
 		_ = sdl.SetWindowSize(app.window, i32(w), i32(h))
+	case "drop":
+		if len(words) >= 4 {
+			x, _ := strconv.parse_f32(words[1])
+			y, _ := strconv.parse_f32(words[2])
+			// Path starts after "drop <x> <y> " so spaces in paths are preserved.
+			path := strings.trim_space(line)
+			for _ in 0 ..< 3 {
+				if sp := strings.index_any(path, " \t"); sp >= 0 {
+					path = strings.trim_left(path[sp:], " \t")
+				}
+			}
+			fake: sdl.Event
+			fake.type = .DROP_BEGIN
+			handle_event(app, &fake)
+			fake = {}
+			fake.type = .DROP_POSITION
+			fake.drop.x, fake.drop.y = x, y
+			handle_event(app, &fake)
+			fake = {}
+			fake.type = .DROP_FILE
+			fake.drop.x, fake.drop.y = x, y
+			fake.drop.data = strings.clone_to_cstring(path, context.temp_allocator)
+			handle_event(app, &fake)
+			fake = {}
+			fake.type = .DROP_COMPLETE
+			fake.drop.x, fake.drop.y = x, y
+			handle_event(app, &fake)
+		}
 	case "reconnect":
 		reconnect(app)
 	case "close_window":

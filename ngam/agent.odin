@@ -68,6 +68,7 @@ Agent :: struct {
 	reporting:    u8, // the held SDL button whose events go to the agent
 	scroll_acc:   f32, // wheel movement left over from the last scroll (trackpads send fractions)
 	colors:       [2]i32, // the default fg and bg the terminal was given
+	tmp:          Agent_Tmp, // drag-and-drop, clipboard attachments, and .tmp menu
 }
 
 // Per-cell data for one row, gathered before drawing it.
@@ -121,6 +122,7 @@ agent_destroy :: proc(app: ^App) {
 	if a.term != nil {ghostty.terminal_free(a.term)}
 	delete(a.exit)
 	delete(a.reason)
+	agent_tmp_destroy(&a.tmp)
 	a^ = {}
 }
 
@@ -256,6 +258,7 @@ agent_session_closed :: proc(app: ^App) {
 	set_string(&a.reason, "")
 	a.selecting = false
 	a.dragging = false
+	agent_tmp_reset(&a.tmp)
 	app.focus = .Editor
 }
 
@@ -340,21 +343,43 @@ agent_button_shown :: proc(app: ^App) -> bool {
 	return app.link != nil && !app.setup_open
 }
 
-// agent_button_hover records whether the mouse is over the button. It
-// returns true when that changed.
+// agent_menu_button_rect is the hamburger button left of the hide button
+// in the agent pane's header, for listing and managing .tmp files.
+agent_menu_button_rect :: proc(app: ^App) -> mu.Rect {
+	r := agent_button_rect(app)
+	gap := i32(2 * app.density)
+	return {r.x - r.w - gap, r.y, r.w, r.h}
+}
+
+agent_menu_button_shown :: proc(app: ^App) -> bool {
+	return agent_visible(app) && !app.setup_open
+}
+
+// agent_button_hover records whether the mouse is over the header buttons.
+// It returns true when that changed.
 agent_button_hover :: proc(app: ^App) -> bool {
 	r := agent_button_rect(app)
 	m := app.mouse
 	over := agent_button_shown(app) && m.x >= r.x && m.y >= r.y && m.x < r.x + r.w && m.y < r.y + r.h
-	changed := over != app.agent.btn_hover
+	mr := agent_menu_button_rect(app)
+	over_menu := agent_menu_button_shown(app) && m.x >= mr.x && m.y >= mr.y && m.x < mr.x + mr.w && m.y < mr.y + mr.h
+	changed := over != app.agent.btn_hover || over_menu != app.agent.tmp.menu_hover
 	app.agent.btn_hover = over
+	app.agent.tmp.menu_hover = over_menu
 	return changed
 }
 
-// agent_button_click handles a press on the button. It returns true when
-// the press was on the button.
+// agent_button_click handles a press on the header buttons. It returns
+// true when the press was on one of them.
 agent_button_click :: proc(app: ^App) -> bool {
 	agent_button_hover(app)
+	if app.agent.tmp.menu_hover {
+		mr := agent_menu_button_rect(app)
+		agent_tmp_refresh(app)
+		menu_open_agent_tmp(app, mr.x + mr.w, agent_header_h(app))
+		app.need_draw = true
+		return true
+	}
 	if !app.agent.btn_hover {
 		return false
 	}
@@ -414,6 +439,16 @@ agent_header_frame :: proc(app: ^App) {
 	color := blend(bg, fg, 0.6)
 	mu.draw_text(ctx, mu.Font(&ui.small), title, {tx, ty}, color)
 	mu.draw_text(ctx, mu.Font(&ui.small), title, {tx + 1, ty}, color)
+	mr := agent_menu_button_rect(app)
+	if a.tmp.menu_hover {
+		hint := ".tmp"
+		hw := text_width(&ui.small, hint)
+		hx := mr.x - hw - i32(6 * d)
+		if hx > tx + text_width(&ui.small, title) + i32(8 * d) {
+			mu.draw_text(ctx, mu.Font(&ui.small), hint, {hx, ty}, blend(bg, fg, 0.8))
+		}
+	}
+	draw_agent_menu_button(app, mr)
 	draw_agent_button(app, agent_button_rect(app))
 }
 
@@ -448,6 +483,33 @@ draw_agent_button :: proc(app: ^App, r: mu.Rect) {
 		mu.draw_rect(ctx, {split, y, x + iw - split, ih}, color)
 	} else {
 		mu.draw_rect(ctx, {split, y, t, ih}, color)
+	}
+}
+
+// draw_agent_menu_button draws the hamburger icon (three horizontal bars)
+// in r, matching draw_agent_button's colours and hover state.
+@(private = "file")
+draw_agent_menu_button :: proc(app: ^App, r: mu.Rect) {
+	ctx := &app.ui.ctx
+	fg, bg := app.grid.default_fg, app.grid.default_bg
+	open := app.menu.open && app.menu.kind == .Agent_Tmp
+	color := blend(bg, fg, 0.45)
+	if app.agent.tmp.menu_hover {
+		mu.draw_rect(ctx, r, blend(bg, fg, 0.12))
+		color = blend(bg, fg, 0.9)
+	} else if open {
+		mu.draw_rect(ctx, r, blend(bg, fg, 0.07))
+		color = blend(bg, fg, 0.9)
+	}
+	d := app.density
+	t := max(i32(d), 1)
+	iw := i32(12 * d)
+	gap := max(i32(3 * d), t + 1)
+	ih := 3 * t + 2 * gap
+	x := r.x + (r.w - iw) / 2
+	y := r.y + (r.h - ih) / 2
+	for i in i32(0) ..< 3 {
+		mu.draw_rect(ctx, {x, y + i * (t + gap), iw, t}, color)
 	}
 }
 
@@ -1025,6 +1087,30 @@ agent_draw :: proc(app: ^App) {
 		bh := uf.cell_h + pad * 2
 		fill(rd, uf, left + div, h - bh, px - div, bh, ui_color(app.ui.colors.accent))
 		text(rd, uf, left + div + pad, h - bh + pad, msg, {1, 1, 1, 1})
+	}
+
+	// Highlight the pane while the user drags a file over it.
+	if a.tmp.drop_over {
+		hh := agent_header_h(app)
+		bx, by, bw, bh := left + div, hh, px - div, max(h - hh, 0)
+		ac := ui_color(app.ui.colors.accent)
+		tint := sdl.FColor{ac.r, ac.g, ac.b, 0.14}
+		fill(rd, f, bx, by, bw, bh, tint)
+		bt := max(i32(2 * d), 2)
+		fill(rd, f, bx, by, bw, bt, ac)
+		fill(rd, f, bx, by + bh - bt, bw, bt, ac)
+		fill(rd, f, bx, by, bt, bh, ac)
+		fill(rd, f, bx + bw - bt, by, bt, bh, ac)
+
+		uf := &app.ui.font
+		label := "Drop to attach to agent"
+		pad := i32(10 * d)
+		pw := text_width(uf, label) + pad * 2
+		ph := uf.cell_h + pad
+		px0 := bx + (bw - pw) / 2
+		py0 := by + (bh - ph) / 2
+		fill(rd, uf, px0, py0, pw, ph, ac)
+		text(rd, uf, px0 + pad, py0 + pad / 2, label, {1, 1, 1, 1})
 	}
 }
 

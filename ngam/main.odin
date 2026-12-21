@@ -858,6 +858,13 @@ dispatch_event :: proc(ev: ^sdl.Event) {
 	}
 	if app := find_window_by_id(event_window_id(ev)); app != nil {
 		handle_event(app, ev)
+	} else {
+		#partial switch ev.type {
+		case .DROP_BEGIN, .DROP_POSITION, .DROP_FILE, .DROP_TEXT, .DROP_COMPLETE:
+			if active := active_window(); active != nil {
+				handle_event(active, ev)
+			}
+		}
 	}
 }
 
@@ -886,6 +893,8 @@ event_window_id :: proc(ev: ^sdl.Event) -> sdl.WindowID {
 		return ev.key.windowID
 	case .TEXT_INPUT:
 		return ev.text.windowID
+	case .DROP_BEGIN, .DROP_POSITION, .DROP_FILE, .DROP_TEXT, .DROP_COMPLETE:
+		return ev.drop.windowID
 	}
 	return 0
 }
@@ -935,7 +944,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		}
 		if app.editor_btn != "" {
 			editor_mouse(app, app.editor_btn, "drag")
-		} else if app.setup_open || app.mouse.x < editor_x(app) || ctx.mouse_down_bits != {} || ctx.hover_id != 0 {
+		} else if app.setup_open || app.menu.open || app.quick.open || app.mouse.x < editor_x(app) || ctx.mouse_down_bits != {} || ctx.hover_id != 0 {
 			app.need_draw = true // hover effects
 		}
 	case .MOUSE_BUTTON_DOWN:
@@ -1007,17 +1016,19 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		if blame_detail_wheel(app, {mx, i32(ev.wheel.mouse_y * app.density)}, ev.wheel.y) {
 			return
 		}
-		if agent_over(app, mx) {
-			app.mouse = {mx, i32(ev.wheel.mouse_y * app.density)}
-			agent_wheel(app, ev.wheel.y)
-			return
-		}
-		if !app.setup_open && app.link != nil && mx >= editor_x(app) {
-			app.mouse = {mx, i32(ev.wheel.mouse_y * app.density)}
-			if !ext_wheel(app, ev.wheel.y) {
-				editor_wheel(app, ev.wheel.x, ev.wheel.y)
+		if !app.menu.open {
+			if agent_over(app, mx) {
+				app.mouse = {mx, i32(ev.wheel.mouse_y * app.density)}
+				agent_wheel(app, ev.wheel.y)
+				return
 			}
-			return
+			if !app.setup_open && app.link != nil && mx >= editor_x(app) {
+				app.mouse = {mx, i32(ev.wheel.mouse_y * app.density)}
+				if !ext_wheel(app, ev.wheel.y) {
+					editor_wheel(app, ev.wheel.x, ev.wheel.y)
+				}
+				return
+			}
 		}
 		// microui scrolls the area under the mouse, so it must know where
 		// that is, even when the wheel turns before any mouse motion.
@@ -1104,7 +1115,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 			case .None:
 				agent_key_down(app, ev.key)
 			case .Paste:
-				agent_paste(app, clipboard_get())
+				agent_paste_clipboard(app)
 			case .Copy:
 				agent_copy(app)
 			}
@@ -1160,6 +1171,16 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		} else {
 			nvim_input(app, text_input(&app.input, text))
 		}
+	case .DROP_BEGIN:
+		agent_drop_begin(app)
+	case .DROP_POSITION:
+		agent_drop_position(app, ev.drop.x, ev.drop.y)
+	case .DROP_FILE:
+		if ev.drop.data != nil {
+			agent_drop_file(app, ev.drop.x, ev.drop.y, string(ev.drop.data))
+		}
+	case .DROP_COMPLETE:
+		agent_drop_complete(app, ev.drop.x, ev.drop.y)
 	}
 }
 

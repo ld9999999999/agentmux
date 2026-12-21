@@ -31,7 +31,7 @@ type holder struct {
 	ide  *ideServer
 
 	mu      sync.Mutex
-	ring    []byte
+	ring    ptyRing
 	clients map[*client]bool
 	rows    uint16
 	cols    uint16
@@ -70,7 +70,7 @@ func runHolder(id string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = s.Cwd
 	cmd.Env = agentEnv(s)
-	h := &holder{s: s, cmd: cmd, clients: map[*client]bool{}, rows: 40, cols: 120}
+	h := &holder{s: s, cmd: cmd, clients: map[*client]bool{}, rows: 40, cols: 120, ring: ptyRing{limit: ringSize}}
 	if cfg.IDE != "" {
 		removeStaleIDELock(s)
 		if h.ide, err = startIDE(s, cfg.IDE); err != nil {
@@ -196,10 +196,7 @@ func (h *holder) readPTY() {
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
 			h.mu.Lock()
-			h.ring = append(h.ring, chunk...)
-			if len(h.ring) > ringSize {
-				h.ring = append([]byte(nil), h.ring[len(h.ring)-ringSize:]...)
-			}
+			h.ring.append(chunk)
 			frame := framed(frameData, chunk)
 			for c := range h.clients {
 				select {
@@ -256,7 +253,7 @@ func (h *holder) serve(conn net.Conn) {
 			h.mu.Unlock()
 			return
 		}
-		c.out <- framed(frameData, append([]byte(nil), h.ring...))
+		c.out <- framed(frameData, h.ring.replay())
 		h.clients[c] = true
 		h.mu.Unlock()
 		go func() {

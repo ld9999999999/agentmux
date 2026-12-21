@@ -296,7 +296,7 @@ editbar_frame :: proc(app: ^App) {
 		}
 		draw_button(app, .Changes, app.settings.change_bars)
 		draw_button(app, .Blame, app.editbar.blame_on)
-		draw_button(app, .Terms, app.menu.open && app.menu.terms)
+		draw_button(app, .Terms, app.menu.open && app.menu.kind == .Terms)
 		mu.end_window(ctx)
 	}
 	blame_frame(app)
