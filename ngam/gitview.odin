@@ -430,7 +430,6 @@ git_click :: proc(app: ^App, row: int, mods: sdl.Keymod) {
 
 // git_diff opens a file's changes in an nvim diff tab, with the agentmux
 // plugin's git_diff. The arguments go as Lua values, so any path works.
-@(private = "file")
 git_diff :: proc(app: ^App, path: string, staged: bool, old: string) {
 	old_v: mp.Value
 	if old != "" {

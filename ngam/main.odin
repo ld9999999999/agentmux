@@ -509,6 +509,8 @@ destroy_window :: proc(app: ^App, save_record: bool) -> int {
 	delete(app.host)
 	delete(app.last_host)
 	delete(app.last_session)
+	delete(app.menu.path)
+	delete(app.menu.old_path)
 	delete(app.toast)
 	delete(app.window_record.host)
 	delete(app.window_record.session)
@@ -911,6 +913,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 	case .WINDOW_MOVED, .WINDOW_RESIZED, .WINDOW_MAXIMIZED, .WINDOW_RESTORED:
 		window_record_save(app)
 	case .WINDOW_MOUSE_LEAVE:
+		agent_link_clear_hover(app)
 		if app.panel.over_edge || app.agent.over_divider {
 			app.panel.over_edge = false
 			app.agent.over_divider = false
@@ -918,6 +921,9 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		}
 	case .WINDOW_FOCUS_GAINED, .WINDOW_FOCUS_LOST:
 		app.focused = ev.type == .WINDOW_FOCUS_GAINED
+		if !app.focused {
+			agent_link_cancel_menu(app)
+		}
 		if app.focused {
 			prev := g.active
 			g.active = app
@@ -951,6 +957,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		app.mouse = {i32(ev.button.x * app.density), i32(ev.button.y * app.density)}
 		app.click_mods = sdl.GetModState()
 		app.click_count = int(ev.button.clicks)
+		agent_link_cancel_menu(app)
 		if (askpass_open() && askpass_is_target(app)) || quit_ask_open(app) || ((app.menu.open || app.quick.open) && !app.setup_open) {
 			// The menu or quick open takes the click; one outside closes it.
 			if b, ok := ui_mouse_button(ev.button.button); ok {
@@ -1036,6 +1043,7 @@ handle_event :: proc(app: ^App, ev: ^sdl.Event) {
 		mu.input_scroll(ctx, 0, i32(-ev.wheel.y * 30 * app.density))
 		app.need_draw = true
 	case .KEY_DOWN:
+		agent_link_cancel_menu(app)
 		keys, action := key_down(&app.input, ev.key)
 		if askpass_open() && askpass_is_target(app) {
 			// The dialog takes every key while ssh waits for an answer.

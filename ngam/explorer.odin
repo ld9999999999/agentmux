@@ -47,19 +47,10 @@ Explorer :: struct {
 	reveal_open: bool, // reveal is a folder, to be opened too
 	error:    string,
 	watched:  string, // the folders last sent to nvim to watch, one per line
-	// A refresh empties the tree and reads the open folders again, one
-	// answer at a time. The tree is short until then, which would scroll
-	// it to the top, so its scroll is put back each frame until all the
-	// answers are in.
-	pending:  int, // scans of this gen still waiting for an answer
-	scroll:   i32, // the tree's scroll, saved each frame
-	restore:  i32, // the scroll to put back
-	restoring: bool,
-	settled:  int, // frames drawn since the last answer came in
 }
 
 // Lua run in nvim: list a folder ("" for the current folder). Returns
-// {folder, {{name, is_folder}, ...}}, folders first, sorted by name.
+// {folder, {{name, is_folder}, ...}, err}, folders first, sorted by name.
 @(private = "file")
 SCAN_LUA :: `
 local dir = ...
@@ -85,12 +76,57 @@ end)
 return {dir, out, ''}
 `
 
+// Lua run in nvim: list the current folder and every open folder under it
+// in one call. Returns {root, entries, err}, where each open folder entry
+// carries its own entries as a third element.
+@(private = "file")
+SCAN_TREE_LUA :: `
+local expanded_list = ...
+local expanded = {}
+for _, p in ipairs(expanded_list) do expanded[p] = true end
+local root = vim.fn.getcwd()
+
+local function scan(dir)
+  local out = {}
+  local h = vim.uv.fs_scandir(dir)
+  if not h then return out, 'cannot read ' .. dir end
+  while true do
+    local name, kind = vim.uv.fs_scandir_next(h)
+    if not name then break end
+    if kind == 'link' then
+      local st = vim.uv.fs_stat(dir .. '/' .. name)
+      kind = st and st.type or 'file'
+    end
+    if name ~= '.git' and name ~= '.DS_Store' then
+      out[#out + 1] = {name, kind == 'directory'}
+    end
+  end
+  table.sort(out, function(a, b)
+    if a[2] ~= b[2] then return a[2] end
+    return a[1]:lower() < b[1]:lower()
+  end)
+  for _, e in ipairs(out) do
+    if e[2] then
+      local p = dir .. '/' .. e[1]
+      if expanded[p] then
+        expanded[p] = nil
+        e[3] = scan(p)
+      end
+    end
+  end
+  return out, ''
+end
+
+local entries, err = scan(root)
+return {root, entries, err}
+`
+
 // What a scan was for, passed through exec_lua.
 @(private = "file")
 Scan_Req :: struct {
 	gen:     int,
-	node:    int, // -1 for the root
-	replace: bool, // the folder is read again, so its old entries are dropped
+	node:    int,
+	replace: bool, // the folder is read again, so its old entries are replaced
 }
 
 // explorer_reset forgets everything, for a new session.
@@ -108,8 +144,6 @@ explorer_reset :: proc(e: ^Explorer) {
 	delete(e.watched)
 	e.watched = ""
 	e.gen += 1
-	e.pending = 0
-	e.restoring = false
 }
 
 explorer_destroy :: proc(e: ^Explorer) {
@@ -120,26 +154,48 @@ explorer_destroy :: proc(e: ^Explorer) {
 }
 
 @(private = "file")
-clear_nodes :: proc(e: ^Explorer) {
-	for &n in e.nodes {
+free_nodes :: proc(nodes: ^[dynamic]Ex_Node) {
+	for &n in nodes {
 		delete(n.name)
 		delete(n.path)
 		delete(n.children)
 	}
-	clear(&e.nodes)
+	clear(nodes)
+}
+
+@(private = "file")
+clear_nodes :: proc(e: ^Explorer) {
+	free_nodes(&e.nodes)
 	clear(&e.rows)
 	delete(e.error)
 	e.error = ""
 }
 
-// explorer_refresh reads the tree again from the root, opening the same
-// folders as before.
+// explorer_poll updates git's letters on a schedule and when the window
+// gains focus; watch.lua keeps the tree itself up to date.
+explorer_poll :: proc(app: ^App) {
+	if len(app.explorer.nodes) == 0 {
+		explorer_refresh(app)
+		return
+	}
+	git_refresh(app)
+}
+
+// explorer_refresh reads the root and all open folders in one Lua call,
+// keeping the current tree on screen until the new one is ready and
+// swapping it atomically when anything changed.
 explorer_refresh :: proc(app: ^App) {
 	e := &app.explorer
 	e.gen += 1
-	e.pending = 0
-	keep_scroll(e)
-	scan(app, "", -1)
+	expanded := make([dynamic]mp.Value, 0, len(e.expanded), context.temp_allocator)
+	for k in e.expanded {
+		append(&expanded, k)
+	}
+	gen := new(int)
+	gen^ = e.gen
+	if !exec_lua(app, SCAN_TREE_LUA, {expanded[:]}, scan_tree_done, gen) {
+		free(gen)
+	}
 	git_refresh(app) // the files' git letters
 }
 
@@ -148,22 +204,121 @@ scan :: proc(app: ^App, path: string, node: int, replace := false) {
 	e := &app.explorer
 	req := new(Scan_Req)
 	req^ = {e.gen, node, replace}
-	if exec_lua(app, SCAN_LUA, {path}, scan_done, req) {
-		e.pending += 1
-	} else {
+	if !exec_lua(app, SCAN_LUA, {path}, scan_done, req) {
 		free(req)
 	}
 }
 
-// keep_scroll holds the tree's scroll where it is while folders are read
-// again.
 @(private = "file")
-keep_scroll :: proc(e: ^Explorer) {
-	if !e.restoring && len(e.nodes) > 0 {
-		e.restoring = true
-		e.restore = e.scroll
+build_tree_children :: proc(nodes: ^[dynamic]Ex_Node, parent: int, dir: string, entries: []mp.Value) {
+	for v in entries {
+		entry := mp.as_array(v)
+		name := mp.as_str(mp.at(entry, 0))
+		is_dir := mp.as_bool(mp.at(entry, 1))
+		sub := mp.at(entry, 2)
+		child := Ex_Node {
+			name   = strings.clone(name),
+			path   = strings.concatenate({dir, "/", name}),
+			dir    = is_dir,
+			depth  = nodes[parent].depth + 1,
+			loaded = is_dir && sub != nil,
+		}
+		append(nodes, child)
+		idx := len(nodes) - 1
+		append(&nodes[parent].children, idx)
+		if is_dir && sub != nil {
+			build_tree_children(nodes, idx, nodes[idx].path, mp.as_array(sub))
+		}
 	}
-	e.settled = 0
+}
+
+@(private = "file")
+trees_equal :: proc(a: []Ex_Node, ai: int, b: []Ex_Node, bi: int) -> bool {
+	na, nb := &a[ai], &b[bi]
+	if na.name != nb.name || na.path != nb.path || na.dir != nb.dir || na.depth != nb.depth || na.loaded != nb.loaded {
+		return false
+	}
+	if len(na.children) != len(nb.children) {
+		return false
+	}
+	for i in 0 ..< len(na.children) {
+		if !trees_equal(a, na.children[i], b, nb.children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+children_equal :: proc(nodes: []Ex_Node, parent: int, entries: []mp.Value) -> bool {
+	kids := nodes[parent].children
+	if len(kids) != len(entries) {
+		return false
+	}
+	for v, i in entries {
+		entry := mp.as_array(v)
+		n := &nodes[kids[i]]
+		if n.name != mp.as_str(mp.at(entry, 0)) || n.dir != mp.as_bool(mp.at(entry, 1)) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+scan_tree_done :: proc(app: ^App, result: mp.Value, failed: bool, user: rawptr) {
+	gen := (^int)(user)
+	defer free(gen)
+	e := &app.explorer
+	if gen^ != e.gen || failed {
+		return
+	}
+	r := mp.as_array(result)
+	dir := mp.as_str(mp.at(r, 0))
+	entries := mp.as_array(mp.at(r, 1))
+	msg := mp.as_str(mp.at(r, 2))
+
+	next: [dynamic]Ex_Node
+	append(&next, Ex_Node{
+		name   = strings.clone(filepath.base(dir)),
+		path   = strings.clone(dir),
+		dir    = true,
+		depth  = -1,
+		loaded = true,
+	})
+	build_tree_children(&next, 0, dir, entries)
+
+	if len(e.nodes) == len(next) && msg == e.error && len(e.nodes) > 0 && trees_equal(e.nodes[:], 0, next[:], 0) {
+		free_nodes(&next)
+		delete(next)
+		if e.reveal != "" {
+			expand_to(app, e.reveal)
+		}
+		explorer_watch(app)
+		return
+	}
+
+	clear_nodes(e)
+	delete(e.nodes)
+	e.nodes = next
+	if msg != "" {
+		e.error = strings.clone(msg)
+	}
+	// Bump gen so any single-folder scan started against old node indices
+	// is ignored; any folder expanded while this refresh was in flight is
+	// scanned below.
+	e.gen += 1
+	for &n, i in e.nodes {
+		if n.dir && !n.loaded && e.expanded[n.path] {
+			n.loading = true
+			scan(app, n.path, i)
+		}
+	}
+	app.need_draw = true
+	if e.reveal != "" {
+		expand_to(app, e.reveal)
+	}
+	explorer_watch(app)
 }
 
 @(private = "file")
@@ -171,42 +326,51 @@ scan_done :: proc(app: ^App, result: mp.Value, failed: bool, user: rawptr) {
 	req := (^Scan_Req)(user)
 	defer free(req)
 	e := &app.explorer
-	if req.gen != e.gen {
-		return
-	}
-	e.pending -= 1
-	e.settled = 0
-	if failed {
+	if req.gen != e.gen || failed {
 		return
 	}
 	r := mp.as_array(result)
 	dir := mp.as_str(mp.at(r, 0))
+	entries := mp.as_array(mp.at(r, 1))
 	if msg := mp.as_str(mp.at(r, 2)); msg != "" {
 		delete(e.error)
 		e.error = strings.clone(msg)
 	}
 	parent := req.node
-	if parent < 0 {
-		// A new root: the old tree goes, the open folders stay known.
-		clear_nodes(e)
-		append(&e.nodes, Ex_Node{name = strings.clone(filepath.base(dir)), path = strings.clone(dir), dir = true, depth = -1})
-		parent = 0
-	}
-	if parent >= len(e.nodes) {
+	if parent < 0 || parent >= len(e.nodes) || e.nodes[parent].path != dir {
 		return
 	}
+	if req.replace && children_equal(e.nodes[:], parent, entries) {
+		e.nodes[parent].loading = false
+		return
+	}
+	old_dirs: map[string]int
 	if req.replace {
+		old_dirs = make(map[string]int, len(e.nodes[parent].children), context.temp_allocator)
+		for c in e.nodes[parent].children {
+			if e.nodes[c].dir && e.nodes[c].loaded {
+				old_dirs[e.nodes[c].path] = c
+			}
+		}
 		// The old child nodes stay in e.nodes, unused, until the next full
 		// refresh.
 		clear(&e.nodes[parent].children)
 	}
-	for v in mp.as_array(mp.at(r, 1)) {
+	for v in entries {
 		entry := mp.as_array(v)
 		name := mp.as_str(mp.at(entry, 0))
+		is_dir := mp.as_bool(mp.at(entry, 1))
+		path := strings.concatenate({dir, "/", name}, context.temp_allocator)
+		if is_dir {
+			if old_idx, ok := old_dirs[path]; ok {
+				append(&e.nodes[parent].children, old_idx)
+				continue
+			}
+		}
 		child := Ex_Node {
 			name  = strings.clone(name),
-			path  = strings.concatenate({dir, "/", name}),
-			dir   = mp.as_bool(mp.at(entry, 1)),
+			path  = strings.clone(path),
+			dir   = is_dir,
 			depth = e.nodes[parent].depth + 1,
 		}
 		append(&e.nodes, child)
@@ -259,7 +423,6 @@ explorer_dir_changed :: proc(app: ^App, dir: string) {
 	#reverse for &n, i in e.nodes {
 		if n.dir && n.loaded && n.path == dir && (i == 0 || e.expanded[n.path]) {
 			n.loading = true
-			keep_scroll(e)
 			scan(app, n.path, i, replace = true)
 			git_refresh(app) // a new file is untracked
 			return
@@ -294,28 +457,12 @@ explorer_draw :: proc(app: ^App) -> int {
 			// below it, and each scrolls on its own. (microui counts a
 			// negative height back from the bottom, less 1.)
 			mu.layout_row(ctx, {-1}, -buffers_height(app) - 1)
-			if e.restoring {
-				// Before begin_panel, which lays the rows out at this scroll.
-				if cnt := mu.get_container(ctx, "!tree"); cnt != nil {
-					cnt.scroll.y = e.restore
-				}
-				// Stop two frames after the last answer: the first of them
-				// still measures the short tree.
-				if e.pending <= 0 {
-					e.settled += 1
-					e.restoring = e.settled < 3
-				}
-				app.need_draw = true
-			}
 			mu.begin_panel(ctx, "!tree", {.NO_FRAME})
 			if e.error != "" {
 				mu.layout_row(ctx, {-1}, 0)
 				mu.text(ctx, e.error)
 			}
 			walk(app, 0, &clicked)
-			if cnt := mu.get_current_container(ctx); cnt != nil {
-				e.scroll = cnt.scroll.y
-			}
 			mu.end_panel(ctx)
 		}
 	}
@@ -448,7 +595,6 @@ scroll_into_view :: proc(app: ^App) {
 			// scroll within the content.
 			cnt.scroll.y += r.y + r.h / 2 - (body.y + body.h / 2)
 			app.need_draw = true
-			e.restoring = false // the file to show wins
 		}
 	}
 	delete(e.reveal)
@@ -523,14 +669,15 @@ preview_mods :: proc(mods: sdl.Keymod) -> bool {
 // edit_file opens path in nvim's current window. In a diff tab (the
 // agentmux plugin's git or agent diffs) it goes to another tab first, so
 // the diff stays whole. With peek the file opens as a peeked buffer (see
-// buffers.odin).
-edit_file :: proc(app: ^App, path: string, peek := false) {
-	exec_lua(app, EDIT_LUA, {path, i64(0), peek})
+// buffers.odin). When line > 0, the cursor moves to that 1-based line
+// (and optional 1-based column).
+edit_file :: proc(app: ^App, path: string, peek := false, line := 0, col_num := 0) {
+	exec_lua(app, EDIT_LUA, {path, i64(0), peek, i64(line), i64(col_num)})
 }
 
 // EDIT_LUA opens a path, or shows buffer nr when nr is non-zero.
 EDIT_LUA :: `
-local path, nr, peek = ...
+local path, nr, peek, line, col = ...
 local function is_diff(t) return vim.t[t].agentmux_git_diff or vim.t[t].agentmux_diff end
 if is_diff(0) then
   local other
@@ -548,5 +695,9 @@ else
   else
     vim.cmd('edit ' .. vim.fn.fnameescape(path))
   end
+end
+if type(line) == 'number' and line > 0 then
+  local c = (type(col) == 'number' and col > 0) and (col - 1) or 0
+  pcall(vim.api.nvim_win_set_cursor, 0, {line, c})
 end
 `

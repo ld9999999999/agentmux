@@ -27,15 +27,21 @@ Menu_Kind :: enum {
 	File,
 	Terms,
 	Agent_Tmp,
+	Agent_File,
 }
 
 Menu :: struct {
-	open: bool,
-	path: string, // "" for an unnamed buffer
-	dir:  bool,
-	buf:  int, // the nvim buffer the row stands for, or 0
-	at:   [2]i32, // the top left (or top right for Terms / Agent_Tmp), in window pixels
-	kind: Menu_Kind,
+	open:     bool,
+	path:     string, // "" for an unnamed buffer
+	dir:      bool,
+	buf:      int, // the nvim buffer the row stands for, or 0
+	line:     int, // 1-based line to jump to on Open (Agent_File), or 0
+	col_num:  int, // 1-based column to jump to on Open (Agent_File), or 0
+	modified: bool, // file has git changes (Agent_File)
+	staged:   bool, // diff is HEAD vs index (Agent_File)
+	old_path: string, // rename source path in HEAD (Agent_File)
+	at:       [2]i32, // the top left (or top right for Terms / Agent_Tmp), in window pixels
+	kind:     Menu_Kind,
 }
 
 @(private = "file")
@@ -98,6 +104,26 @@ menu_open_agent_tmp :: proc(app: ^App, right, top: i32) {
 	app.need_draw = true
 }
 
+// menu_open_agent_file opens the right-click menu for a detected file link
+// in the agent pane, offering Open, Show Diff (if modified in git), and Copy Path.
+menu_open_agent_file :: proc(app: ^App, path: string, line, col_num: int, modified, staged: bool, old_path: string, at: [2]i32) {
+	m := &app.menu
+	delete(m.path)
+	delete(m.old_path)
+	m.path = strings.clone(path)
+	m.dir = false
+	m.buf = 0
+	m.line = line
+	m.col_num = col_num
+	m.modified = modified
+	m.staged = staged
+	m.old_path = strings.clone(old_path)
+	m.at = at
+	m.kind = .Agent_File
+	m.open = true
+	app.need_draw = true
+}
+
 menu_close :: proc(app: ^App) {
 	app.menu.open = false
 	app.need_draw = true
@@ -139,6 +165,9 @@ menu_frame :: proc(app: ^App) {
 		return
 	case .Agent_Tmp:
 		agent_tmp_frame(app)
+		return
+	case .Agent_File:
+		agent_file_frame(app)
 		return
 	case .File:
 	}
@@ -392,5 +421,66 @@ agent_tmp_frame :: proc(app: ^App) {
 			agent_tmp_erase(app)
 		}
 		ui.right_click = false
+	}
+}
+
+// agent_file_frame draws the right-click menu for a file link in the agent
+// pane: Open, Show Diff (when the file is modified in git), and Copy Path.
+@(private = "file")
+agent_file_frame :: proc(app: ^App) {
+	m := &app.menu
+	ui := &app.ui
+	ctx := &ui.ctx
+	Agent_File_Item :: enum {
+		Open,
+		Show_Diff,
+		Copy_Path,
+	}
+	LABELS := [Agent_File_Item]string {
+		.Open      = "Open",
+		.Show_Diff = "Show Diff",
+		.Copy_Path = "Copy Path",
+	}
+	items := make([dynamic]Agent_File_Item, context.temp_allocator)
+	append(&items, Agent_File_Item.Open)
+	if m.modified {
+		append(&items, Agent_File_Item.Show_Diff)
+	}
+	append(&items, Agent_File_Item.Copy_Path)
+
+	pad := ctx.style.padding
+	row_h := ui.font.cell_h + pad
+	w: i32 = 0
+	for it in items {
+		w = max(w, text_width(&ui.font, LABELS[it]))
+	}
+	w += pad * 6
+	h := i32(len(items)) * (row_h + ctx.style.spacing) + pad * 2
+	ww, wh := window_pixels(app)
+	r := mu.Rect{max(min(m.at.x, ww - w - 1), 0), max(min(m.at.y, wh - h - 1), 0), w, h}
+
+	if ctx.mouse_pressed_bits != {} && !point_in(r, ctx.mouse_pos) {
+		menu_close(app)
+		return
+	}
+	if fixed_window(ctx, "!agent_file", r, {.NO_TITLE, .NO_RESIZE, .NO_CLOSE, .NO_SCROLL}, Z_OVERLAY) {
+		for it in items {
+			if list_row(ui, LABELS[it], 0, LABELS[it]) && !ui.right_click {
+				menu_close(app)
+				switch it {
+				case .Open:
+					edit_file(app, m.path, line = m.line, col_num = m.col_num)
+					app.focus = .Editor
+				case .Show_Diff:
+					git_diff(app, m.path, m.staged, m.old_path)
+					app.focus = .Editor
+				case .Copy_Path:
+					clipboard_set(m.path)
+					show_toast(app, "Copied the path.")
+				}
+			}
+			ui.right_click = false
+		}
+		mu.end_window(ctx)
 	}
 }

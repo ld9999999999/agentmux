@@ -233,6 +233,10 @@ buffers_changed :: proc(app: ^App, cwd: string, list, terms: []mp.Value) {
 	if len(old_mod) != len(b.list) || saved(old_mod, b.list[:]) {
 		git_refresh(app)
 	}
+	// If nvim's current folder changed, reload the Explorer tree.
+	if len(app.explorer.nodes) > 0 && cwd != "" && app.explorer.nodes[0].path != cwd {
+		explorer_refresh(app)
+	}
 	// Follow the buffer nvim shows: open the tree down to its file.
 	for x in b.list {
 		if x.current && x.path != "" && x.path != old {

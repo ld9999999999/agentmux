@@ -69,6 +69,7 @@ Agent :: struct {
 	scroll_acc:   f32, // wheel movement left over from the last scroll (trackpads send fractions)
 	colors:       [2]i32, // the default fg and bg the terminal was given
 	tmp:          Agent_Tmp, // drag-and-drop, clipboard attachments, and .tmp menu
+	link:         Agent_Link, // file-link hover detection and right-click menu
 }
 
 // Per-cell data for one row, gathered before drawing it.
@@ -123,6 +124,7 @@ agent_destroy :: proc(app: ^App) {
 	delete(a.exit)
 	delete(a.reason)
 	agent_tmp_destroy(&a.tmp)
+	agent_link_destroy(&a.link)
 	a^ = {}
 }
 
@@ -259,6 +261,7 @@ agent_session_closed :: proc(app: ^App) {
 	a.selecting = false
 	a.dragging = false
 	agent_tmp_reset(&a.tmp)
+	agent_link_reset(&a.link)
 	app.focus = .Editor
 }
 
@@ -699,7 +702,6 @@ on_divider :: proc(app: ^App) -> bool {
 }
 
 // agent_cell returns the agent cell under the mouse, in viewport rows.
-@(private = "file")
 agent_cell :: proc(app: ^App) -> (col, row: int) {
 	ox, oy := agent_origin(app)
 	col = clamp(int((app.mouse.x - ox) / max(app.font.cell_w, 1)), 0, app.agent.cols - 1)
@@ -727,12 +729,16 @@ agent_mouse_down :: proc(app: ^App, button: u8) -> bool {
 	if app.mouse.y < agent_header_h(app) {
 		return true // the header: focus only
 	}
+	if button == sdl.BUTTON_RIGHT && agent_link_right_click(app) {
+		return true
+	}
 	if mb, ok := g_mouse_button(button); ok && agent_reports_mouse(app) {
 		a.reporting = button
 		agent_mouse_send(app, .Press, mb)
 		return true
 	}
 	if button == sdl.BUTTON_LEFT {
+		agent_link_clear_hover(app)
 		col, row := agent_cell(app)
 		ghostty.terminal_set(a.term, .Selection, nil)
 		ref: ghostty.Grid_Ref
@@ -782,8 +788,12 @@ agent_mouse_move :: proc(app: ^App) -> bool {
 	}
 	if over != a.over_divider {
 		a.over_divider = over
+		if over {
+			agent_link_clear_hover(app)
+		}
 		_ = sdl.SetCursor(over ? app.panel.cursor_ew : app.panel.cursor_arrow)
 	}
+	agent_link_mouse_move(app)
 	return false
 }
 
@@ -1007,13 +1017,16 @@ agent_draw :: proc(app: ^App) {
 	cw, ch := f.cell_w, f.cell_h
 	row_cells := make([]Cell_Draw, max(a.cols, 1), context.temp_allocator)
 	cursor_cell: Cell_Draw
+	agent_link_begin_frame(&a.link, a.cols, a.rows)
 	ghostty.render_state_get(a.rs, .Row_Iterator, &a.rows_it)
 	y := 0
 	for ghostty.render_state_row_iterator_next(a.rows_it) {
 		ghostty.render_state_row_get(a.rows_it, .Cells, &a.cells)
 		n := 0
 		for ghostty.render_state_row_cells_next(a.cells) && n < len(row_cells) {
-			row_cells[n] = read_cell(a.cells, &colors)
+			cd := read_cell(a.cells, &colors)
+			row_cells[n] = cd
+			agent_link_set_cell(&a.link, n, y, cd.r)
 			n += 1
 		}
 		py := oy + i32(y) * ch
@@ -1031,6 +1044,9 @@ agent_draw :: proc(app: ^App) {
 			width := cd.wide ? cw * 2 : cw
 			switch cd.underline {
 			case 0:
+				if agent_link_cell_underlined(&a.link, x, y) {
+					fill(rd, f, cx, py + f.underline_y, width, f.line_px, fcol(cd.fg))
+				}
 			case 2:
 				// double
 				fill(rd, f, cx, py + f.underline_y, width, f.line_px, fcol(cd.ul_color))
@@ -1058,6 +1074,7 @@ agent_draw :: proc(app: ^App) {
 		y += 1
 	}
 	ghostty.render_state_clean(a.rs)
+	agent_link_after_draw(app)
 
 	if cursor.visible && cursor.viewport_has_value && a.state != .Closed {
 		draw_agent_cursor(app, &cursor, &cursor_cell, &colors, focused, ox, oy)

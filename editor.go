@@ -317,6 +317,14 @@ func editorCmd(s *Session, bin, handoff, ui string, args ...string) (*exec.Cmd, 
 	}
 	sock := editorSock(s, ui) // ui "" is the terminals' editor
 	_ = os.Remove(sock)
+	// The plugin looks at the other editor's pid file to learn whether that
+	// editor is open, but cannot tell when the pid has been reused. Leave it
+	// only files that are right.
+	for _, u := range []string{uiTerminal, uiGUI} {
+		if p := editorPidPath(s, u); readPid(p) == 0 {
+			_ = os.Remove(p)
+		}
+	}
 
 	exe, _ := os.Executable()
 	origState, ok := os.LookupEnv("XDG_STATE_HOME")

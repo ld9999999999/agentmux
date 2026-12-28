@@ -42,7 +42,7 @@ VIEWS := [?]View {
 		icon = "⧉",
 		key = 'e',
 		poll_ms = 2000,
-		poll = git_refresh, // the files' git letters
+		poll = explorer_poll, // the files' git letters
 		refresh = explorer_refresh,
 		draw = explorer_draw,
 		click = explorer_click,
@@ -92,6 +92,7 @@ Panel :: struct {
 	last_refresh: time.Tick,
 	cursor_ew:    ^sdl.Cursor,
 	cursor_arrow: ^sdl.Cursor,
+	cursor_hand:  ^sdl.Cursor,
 }
 
 panel_init :: proc(app: ^App) {
@@ -106,11 +107,12 @@ panel_init :: proc(app: ^App) {
 	}
 	p.cursor_ew = sdl.CreateSystemCursor(.EW_RESIZE)
 	p.cursor_arrow = sdl.CreateSystemCursor(.DEFAULT)
+	p.cursor_hand = sdl.CreateSystemCursor(.POINTER)
 }
 
 panel_destroy :: proc(app: ^App) {
 	p := &app.panel
-	if p.over_edge || app.agent.over_divider {
+	if p.over_edge || app.agent.over_divider || app.agent.link.cursor_set {
 		_ = sdl.SetCursor(sdl.GetDefaultCursor())
 	}
 	if p.cursor_ew != nil {
@@ -119,8 +121,12 @@ panel_destroy :: proc(app: ^App) {
 	if p.cursor_arrow != nil {
 		sdl.DestroyCursor(p.cursor_arrow)
 	}
+	if p.cursor_hand != nil {
+		sdl.DestroyCursor(p.cursor_hand)
+	}
 	p.cursor_ew = nil
 	p.cursor_arrow = nil
+	p.cursor_hand = nil
 }
 
 // bar_width is the activity bar's width in pixels. The bar shows only
@@ -217,7 +223,13 @@ panel_visible :: proc(app: ^App) -> bool {
 
 panel_focus_gained :: proc(app: ^App) {
 	if panel_visible(app) {
-		panel_refresh(app)
+		v := &VIEWS[app.panel.view]
+		if v.poll != nil {
+			app.panel.last_refresh = time.tick_now()
+			v.poll(app)
+		} else {
+			panel_refresh(app)
+		}
 	}
 }
 

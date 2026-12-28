@@ -226,25 +226,52 @@ func findSession(ref string) (*Session, error) {
 	return nil, fmt.Errorf("session %q is ambiguous", ref)
 }
 
-// readPid returns the pid in a pid file if that process is still running,
-// or 0.
+// readPid returns the pid in a pid file if the process that the file was
+// written for is still running, or 0. A crash, a closed terminal or a reboot
+// leaves pid files behind, and the system may since have given the pid to
+// some other program, which agentmux must not mistake for its own (or kill).
 func readPid(path string) int {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0
+	}
+	pid, err := strconv.Atoi(f[0])
 	if err != nil || pid <= 0 {
 		return 0
 	}
 	if syscall.Kill(pid, 0) != nil {
 		return 0
 	}
+	id, at, err := procStart(pid)
+	if err != nil {
+		return pid
+	}
+	if len(f) > 1 {
+		if f[1] != id {
+			return 0
+		}
+		return pid
+	}
+	// An older agentmux wrote only the pid. Its process was running by
+	// then, so one that started later is not it. Allow for rounding.
+	if st, err := os.Stat(path); err == nil && at.After(st.ModTime().Add(2*time.Second)) {
+		return 0
+	}
 	return pid
 }
 
+// writePid writes a pid file for a running process: its pid, then on a
+// second line the id that procStart gives it.
 func writePid(path string, pid int) error {
-	return writeFileAtomic(path, []byte(strconv.Itoa(pid)+"\n"))
+	text := strconv.Itoa(pid) + "\n"
+	if id, _, err := procStart(pid); err == nil {
+		text += id + "\n"
+	}
+	return writeFileAtomic(path, []byte(text))
 }
 
 // stashCount returns the buffers with unsaved changes in both editor

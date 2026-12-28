@@ -651,9 +651,11 @@ local function set_options()
   vim.o.titlestring = 'agentmux: ' .. id .. ' %t'
 end
 
--- other_open reports whether the session's other editor is running.
+-- other_open reports whether the session's other editor is running. The pid
+-- is the file's first line. agentmux removed the file before it started this
+-- nvim if the pid now belongs to some other program.
 local function other_open()
-  local pid = tonumber(vim.trim(read_file(pid_path_of(other_kind)) or ''))
+  local pid = tonumber((read_file(pid_path_of(other_kind)) or ''):match('^%d+'))
   return pid ~= nil and pid > 0 and uv.kill(pid, 0) == 0
 end
 
